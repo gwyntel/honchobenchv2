@@ -300,7 +300,7 @@ def main() -> int:
         "base_url": os.environ.get("HONCHOBENCH_BASE_URL", DEFAULT_BASE_URL),
         "api_key_env": os.environ.get("HONCHOBENCH_API_KEY_ENV", DEFAULT_API_KEY_ENV),
         "port": int(os.environ.get("HONCHOBENCH_PORT", DEFAULT_HONCHO_PORT)),
-        "out_root": Path(os.environ.get("HONCHOBENCH_OUT", "reports")),
+        "out_root": Path(os.environ.get("HONCHOBENCH_OUT", "reports")).resolve(),
         "data_root": ROOT / "data",
     }
 

@@ -81,6 +81,9 @@ def main() -> int:
         cid = c["conversation_id"]
         print(f"  recall: ingesting {cid} ({len(c['messages'])} msgs)", flush=True)
         concl = ingest_and_collect(base, c, f"recall_{cid}")
+        n_concl = len(R.normalize_conclusions(concl))
+        # 文言：先言所得結論之數，免得空集無聲。
+        print(f"    collected {n_concl} conclusions", flush=True)
         per_convo.append(R.score_conversation(
             cid, labels[cid]["explicit_facts"], concl, judge_fn_recall))
         print(f"    {per_convo[-1]['covered']} covered / "
