@@ -170,6 +170,90 @@ PATCHES = [
         '        # 文言：判官既敗，則判事不成；逕拋，勿以子串代判。\n'
         '        raise',
     ),
+
+    (
+        # 文言：locomo 之判，改用決策之問；其問備述於 instructions。
+        "locomo_common.py",
+        '        response = await openai_client.chat.completions.create(\n'
+        '            model=os.getenv("LOCOMO_JUDGE_MODEL", "gpt-4o-mini"),\n'
+        '            max_tokens=1024,\n'
+        '            temperature=0,\n'
+        '            n=1,\n'
+        '            messages=[\n'
+        '                {"role": "system", "content": system_prompt},\n'
+        '                {"role": "user", "content": user_prompt},\n'
+        '            ],\n'
+        '        )\n'
+        '\n'
+        '        if not response.choices:\n'
+        '            raise ValueError("OpenAI returned empty response")\n'
+        '\n'
+        '        eval_response = response.choices[0].message.content\n'
+        '        if eval_response is None:\n'
+        '            raise ValueError("No text content in response")\n'
+        '\n'
+        '        # Parse JSON response\n'
+        '        try:\n'
+        '            # Strip any markdown code blocks if present\n'
+        '            json_str = eval_response.strip()\n'
+        '            if json_str.startswith("```"):\n'
+        '                json_str = json_str.split("```")[1]\n'
+        '                if json_str.startswith("json"):\n'
+        '                    json_str = json_str[4:]\n'
+        '                json_str = json_str.strip()\n'
+        '\n'
+        '            result = json.loads(json_str)\n'
+        '            passed = result.get("is_sufficient", False)\n'
+        '            reasoning = result.get("final_reasoning", eval_response.strip())\n'
+        '\n'
+        '            return {\n'
+        '                "passed": passed,\n'
+        '                "reasoning": reasoning,\n'
+        '                "arguments_for_sufficient": result.get("arguments_for_sufficient", ""),\n'
+        '                "arguments_for_insufficient": result.get(\n'
+        '                    "arguments_for_insufficient", ""\n'
+        '                ),\n'
+        '            }\n'
+        '        except json.JSONDecodeError:\n'
+        '            # Fallback: check for "sufficient" in the response\n'
+        '            passed = \'is_sufficient": true\' in eval_response.lower() or (\n'
+        '                "sufficient" in eval_response.lower()\n'
+        '                and "insufficient" not in eval_response.lower()\n'
+        '            )\n'
+        '            return {\n'
+        '                "passed": passed,\n'
+        '                "reasoning": eval_response.strip(),\n'
+        '            }',
+        '        from bench.decisions import judge_sufficiency  # via PYTHONPATH\n'
+        '        # 文言：以決策模型代對話判官；無降級。\n'
+        '        v = await judge_sufficiency(\n'
+        '            question=question,\n'
+        '            expected=expected_answer,\n'
+        '            actual=actual_response,\n'
+        '            evidence=evidence_context,\n'
+        '        )\n'
+        '        return {\n'
+        '            "passed": v["passed"],\n'
+        '            "reasoning": v["reasoning"],\n'
+        '            "arguments_for_sufficient": v["arguments_for_sufficient"],\n'
+        '            "arguments_for_insufficient": v["arguments_for_insufficient"],\n'
+        '        }',
+    ),
+    (
+        "locomo_common.py",
+        '    except Exception as e:\n'
+        '        logger.error(f"Error judging response: {e}")\n'
+        '        # Fallback to simple string matching\n'
+        '        is_correct = expected_answer.lower() in actual_response.lower()\n'
+        '        return {\n'
+        '            "passed": is_correct,\n'
+        '            "reasoning": f"Fallback string matching due to error: {\'Match found\' if is_correct else \'No match found\'}",\n'
+        '        }',
+        '    except Exception as e:\n'
+        '        logger.error(f"Error judging response: {e}")\n'
+        '        # 文言：判官既敗，則判事不成；逕拋，勿以子串代判。\n'
+        '        raise',
+    ),
 ]
 
 
