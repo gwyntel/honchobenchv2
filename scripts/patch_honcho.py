@@ -96,6 +96,31 @@ PATCHES = [
         '                    response = await self.anthropic_client.messages.create(\n'
         '                        model=os.getenv("ANTHROPIC_JUDGE_MODEL", "claude-sonnet-4-5"),',
     ),
+    (
+        # 文言：v3.7.0 之遷移建 Vector(1536)，而 .env 定 768，驗證拒之；
+        # 故於 provision 之後、起 API 之前，依 .env 正其維度。單池二途共此。
+        "harness.py",
+        '        print(f"[Instance {self.instance_id}] Database provisioned successfully")\n',
+        '        print(f"[Instance {self.instance_id}] Database provisioned successfully")\n'
+        '\n'
+        '        # 文言：僅 alembic 建表，向量維度仍為 1536；.env 指定 768，啟動驗證必拒。\n'
+        '        # 故於 provision 之後、起 API 之前，依 .env 調整向量維度。\n'
+        '        configure_script = self.project_root / "scripts" / "configure_embeddings.py"\n'
+        '        configure_result = subprocess.run(\n'
+        '            [sys.executable, str(configure_script), "--yes"],\n'
+        '            cwd=self.project_root,\n'
+        '            capture_output=True,\n'
+        '            text=True,\n'
+        '            env=env,\n'
+        '        )\n'
+        '        if configure_result.returncode != 0:\n'
+        '            print(\n'
+        '                f"[Instance {self.instance_id}] Failed to configure embeddings: "\n'
+        '                f"{configure_result.stderr}"\n'
+        '            )\n'
+        '            sys.exit(1)\n'
+        '        print(f"[Instance {self.instance_id}] Embedding dimension configured")\n',
+    ),
 ]
 
 
