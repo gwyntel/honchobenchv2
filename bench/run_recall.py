@@ -33,8 +33,13 @@ def req(base, method, path, body=None):
         return json.loads(raw) if raw else None
 
 
+def _slug(s: str) -> str:
+    """Peer ids must match ^[a-zA-Z0-9_-]+$ — slug both sides before comparing."""
+    return re.sub(r"[^a-zA-Z0-9_-]", "_", s).strip("_")
+
+
 def ingest_and_collect(base, convo, ws):
-    target = re.sub(r"[^a-zA-Z0-9_-]", "_", convo["target_peer"]).strip("_")
+    target = _slug(convo["target_peer"])
     obs = "observer_agent"
     req(base, "POST", "/workspaces", {"id": ws, "metadata": {"bench": "enron-recall"}})
     req(base, "POST", f"/workspaces/{ws}/peers", {"id": obs, "metadata": {"role": "observer"}})
@@ -43,7 +48,7 @@ def ingest_and_collect(base, convo, ws):
         {"id": convo["conversation_id"],
          "peers": {target: {}, obs: {"observe_others": True}}})
     t0 = datetime(2001, 1, 15, 9, 0, 0, tzinfo=timezone.utc)
-    msgs = [{"peer_id": target if m["sender"] == target else obs,
+    msgs = [{"peer_id": target if _slug(m["sender"]) == target else obs,
              "content": m["text"],
              "created_at": (t0 + timedelta(minutes=30 * i)).isoformat()}
             for i, m in enumerate(convo["messages"])]
