@@ -139,10 +139,14 @@ def runner_commands(alias: str, ctx: dict) -> dict[str, list[str]]:
 class Harness:
     """Launch + tear down the honcho stack for one alias."""
 
-    def __init__(self, env: dict[str, str], port: int):
+    def __init__(self, env: dict[str, str], port: int, alias: str = ""):
         self.env = env
         self.port = port
+        self.alias = alias
         self.proc: subprocess.Popen | None = None
+        # 文言：harness 之 stdout 不得為無人讀取之管道；滿則子進程阻塞於 pipe_write。
+        self.log_path = ROOT / f"harness-{alias or port}.log"
+        self._log_fh = None
 
     def start(self) -> None:
         mode = os.environ.get("HONCHOBENCH_START", "harness")
@@ -155,11 +159,13 @@ class Harness:
             self._wait_ready(timeout=120)
             return
         # harness.py: Docker Postgres/Redis + API + deriver, blocks in monitor.
+        # 文言：輸出歸檔，勿用管道；否則緩衝既滿，deriver 滯於 pipe_write 而全棧不前。
+        self._log_fh = open(self.log_path, "w", encoding="utf-8")
         self.proc = subprocess.Popen(
             ["uv", "run", "python", "tests/bench/harness.py",
              "--api-port", str(self.port)],
             cwd=VENDOR, env=self.env,
-            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+            stdout=self._log_fh, stderr=subprocess.STDOUT, text=True,
         )
         self._wait_ready(timeout=600)
 
@@ -168,7 +174,11 @@ class Harness:
         deadline = time.time() + timeout
         while time.time() < deadline:
             if self.proc and self.proc.poll() is not None:
-                tail = self.proc.stdout.read()[-2000:] if self.proc.stdout else ""
+                try:
+                    self._log_fh and self._log_fh.flush()
+                    tail = self.log_path.read_text(encoding="utf-8", errors="replace")[-2000:]
+                except Exception:
+                    tail = ""
                 raise RuntimeError(f"harness exited early:\n{tail}")
             try:
                 urllib.request.urlopen(url, timeout=2)
@@ -187,6 +197,13 @@ class Harness:
         # manual mode teardown
         subprocess.run(["pkill", "-f", "uvicorn src.main:app"], capture_output=True)
         subprocess.run(["pkill", "-f", "python -m src.deriver"], capture_output=True)
+        # 文言：收檔，免得句柄洩漏。
+        if self._log_fh:
+            try:
+                self._log_fh.close()
+            except Exception:
+                pass
+            self._log_fh = None
 
 
 # ---------------------------------------------------------------------------
@@ -211,6 +228,8 @@ def benchmark_alias(alias: str, ctx: dict) -> dict:
         # beam.py reads BEAM_DATA_DIR (patched) instead of the hardcoded path
         "BEAM_DATA_DIR": str(ctx["data_root"] / "beam"),
     }
+    # 文言：vendor 以徑行，需 src；判官之補丁需 bench（本庫）。二者皆自備，勿倚外殼。
+    full_env["PYTHONPATH"] = f"{ROOT}:{VENDOR}"
 
     # harness copies tests/bench/.env into the project root — pre-render it.
     render_harness_dotenv(alias, base_url, key_env)
@@ -219,7 +238,7 @@ def benchmark_alias(alias: str, ctx: dict) -> dict:
     out_dir.mkdir(parents=True, exist_ok=True)
 
     result: dict = {"alias": alias}
-    harness = Harness(full_env, ctx["port"])
+    harness = Harness(full_env, ctx["port"], alias)
     try:
         harness.start()
         result["start"] = "ok"
