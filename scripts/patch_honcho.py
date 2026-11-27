@@ -121,8 +121,66 @@ PATCHES = [
         '            sys.exit(1)\n'
         '        print(f"[Instance {self.instance_id}] Embedding dimension configured")\n',
     ),
+    (
+        # 文言：longmem 之判，改用決策之問；其問備述於 instructions。
+        "longmem_common.py",
+        '        response = await openai_client.chat.completions.create(\n'
+        '            model=os.getenv("LONGMEM_JUDGE_MODEL", "gpt-4o-2024-08-06"),\n'
+        '            max_tokens=10,\n'
+        '            temperature=0,\n'
+        '            n=1,\n'
+        '            messages=[{"role": "user", "content": prompt}],\n'
+        '        )\n'
+        '\n'
+        '        if not response.choices:\n'
+        '            raise ValueError("OpenAI returned empty response")\n'
+        '\n'
+        '        eval_response = response.choices[0].message.content\n'
+        '        if eval_response is None:\n'
+        '            raise ValueError("No text content in response")\n'
+        '\n'
+        '        # Match official evaluation: check if "yes" appears in lowercased response\n'
+        '        passed = "yes" in eval_response.lower()\n'
+        '\n'
+        '        return {\n'
+        '            "passed": passed,\n'
+        '            "reasoning": eval_response.strip(),\n'
+        '        }',
+        '        from bench.decisions import judge_contains  # via PYTHONPATH (v2 repo root)\n'
+        '        # 文言：以決策模型代對話判官。\n'
+        '        v = await judge_contains(\n'
+        '            question=question,\n'
+        '            expected=expected_answer,\n'
+        '            actual=actual_response,\n'
+        '        )\n'
+        '        return {"passed": v["passed"], "reasoning": v["reasoning"]}',
+    ),
+    (
+        "longmem_common.py",
+        '    except Exception as e:\n'
+        '        logger.error(f"Error judging response: {e}")\n'
+        '        # Fallback to simple string matching\n'
+        '        is_correct = expected_answer.lower() in actual_response.lower()\n'
+        '        return {\n'
+        '            "passed": is_correct,\n'
+        '            "reasoning": f"Fallback string matching due to error: {\'Match found\' if is_correct else \'No match found\'}",\n'
+        '        }',
+        '    except Exception as e:\n'
+        '        logger.error(f"Error judging response: {e}")\n'
+        '        # 文言：判官既敗，則判事不成；逕拋，勿以子串代判。\n'
+        '        raise',
+    ),
 ]
 
+
+# 文言：此二條乃先導：僅改舊判官之模型名，使決策版之舊文得合；
+# 其文終為決策版所併，故 --strict 不責其存。
+PREPARATORY = {
+    ("longmem_common.py",
+     '            model=os.getenv("LONGMEM_JUDGE_MODEL", "gpt-4o-2024-08-06"),'),
+    ("locomo_common.py",
+     '            model=os.getenv("LOCOMO_JUDGE_MODEL", "gpt-4o-mini"),'),
+}
 
 def apply(bench_dir: Path) -> list[str]:
     applied = []
@@ -135,6 +193,8 @@ def apply(bench_dir: Path) -> list[str]:
             continue
         if new in text:
             continue  # already patched
+        if (rel, new) in PREPARATORY and old not in text:
+            continue  # 文言：先導之條，已為後條所併。
         if old not in text:
             print(f"  SKIP {rel}: target block not found (already patched differently?)")
             continue
@@ -154,12 +214,14 @@ def main() -> int:
         return 1
     applied = apply(bench_dir)
     if applied:
-        print(f"patched {len(applied)} file(s): {', '.join(applied)}")
+        print(f"patched {len(applied)} block(s): {', '.join(dict.fromkeys(applied))}")
     else:
         print("no changes (already patched or blocks absent)")
     if strict:
         missing = []
         for rel, old, new in PATCHES:
+            if (rel, new) in PREPARATORY:
+                continue
             try:
                 text = (bench_dir / rel).read_text()
             except OSError:
