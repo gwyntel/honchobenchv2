@@ -128,7 +128,11 @@ def apply(bench_dir: Path) -> list[str]:
     applied = []
     for rel, old, new in PATCHES:
         path = bench_dir / rel
-        text = path.read_text()
+        try:
+            text = path.read_text()
+        except OSError:
+            print(f"  SKIP {rel}: file not found")
+            continue
         if new in text:
             continue  # already patched
         if old not in text:
@@ -140,7 +144,11 @@ def apply(bench_dir: Path) -> list[str]:
 
 
 def main() -> int:
-    bench_dir = Path(sys.argv[1]) / "tests" / "bench" if len(sys.argv) > 1 else _BENCH
+    # 文言：--strict 者，補丁既施，仍驗其文悉在；缺則以非零退出，使啟動即敗，
+    # 不待中途耗費而後覺。
+    strict = "--strict" in sys.argv
+    args = [a for a in sys.argv[1:] if not a.startswith("-")]
+    bench_dir = Path(args[0]) / "tests" / "bench" if args else _BENCH
     if not bench_dir.exists():
         print(f"error: bench dir not found: {bench_dir}", file=sys.stderr)
         return 1
@@ -149,6 +157,19 @@ def main() -> int:
         print(f"patched {len(applied)} file(s): {', '.join(applied)}")
     else:
         print("no changes (already patched or blocks absent)")
+    if strict:
+        missing = []
+        for rel, old, new in PATCHES:
+            try:
+                text = (bench_dir / rel).read_text()
+            except OSError:
+                text = ""
+            if new not in text:
+                missing.append(rel)
+        if missing:
+            print(f"STRICT MODE: seams missing after patching: {sorted(set(missing))}",
+                  file=sys.stderr)
+            return 1
     return 0
 
 
