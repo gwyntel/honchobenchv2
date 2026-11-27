@@ -18,8 +18,10 @@ import time
 import urllib.error
 import urllib.request
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 BASE = "http://127.0.0.1:8000/v3"
+DATA = Path(__file__).resolve().parent / "data" / "dataset"
 
 
 def req(method, path, body=None, name=None):
@@ -38,8 +40,8 @@ def req(method, path, body=None, name=None):
 
 
 def main(conversation_id):
-    dataset = json.load(open("/home/hermes/projects/honchobench/data/dataset/conversations.json"))
-    labels = json.load(open("/home/hermes/projects/honchobench/data/dataset/labels.json"))
+    dataset = json.load(open(DATA / "conversations.json"))
+    labels = json.load(open(DATA / "labels.json"))
     convo = next(c for c in dataset if c["conversation_id"] == conversation_id)
     target = convo["target_peer"]
     obs_peer = "observer_agent"
