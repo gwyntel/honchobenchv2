@@ -72,6 +72,11 @@ def _runner_cmd(module: str, *args: str) -> list[str]:
     return ["uv", "run", "python", "-m", f"tests.bench.{module}", *args]
 
 
+def _runner_cmd_wrap(module: str, *args: str) -> list[str]:
+    # 文言：本庫之 runner，不加 tests.bench. 之前綴。
+    return ["uv", "run", "python", "-m", module, *args]
+
+
 def runner_commands(alias: str, ctx: dict) -> dict[str, list[str]]:
     out = ctx["out_root"] / alias
     out.mkdir(parents=True, exist_ok=True)
@@ -119,6 +124,12 @@ def runner_commands(alias: str, ctx: dict) -> dict[str, list[str]]:
             "--provider", "openai",
             "--model", alias,
             "--output-dir", str(out / "coverage"),
+        ),
+        # 文言：recall 階段（第一階）既活；經 Plexus /v1/decisions 判之，不用對話判官。
+        "recall": _runner_cmd_wrap(
+            "bench.run_recall",
+            "--api-port", str(ctx["port"]),
+            "--out", str(out / "recall.json"),
         ),
     }
 
@@ -226,7 +237,8 @@ def benchmark_alias(alias: str, ctx: dict) -> dict:
         **os.environ,
         **role_env,
         # beam.py reads BEAM_DATA_DIR (patched) instead of the hardcoded path
-        "BEAM_DATA_DIR": str(ctx["data_root"] / "beam"),
+        # 文言：外設者尊之，以便單獨試。
+        "BEAM_DATA_DIR": os.environ.get("BEAM_DATA_DIR") or str(ctx["data_root"] / "beam"),
     }
     # 文言：vendor 以徑行，需 src；判官之補丁需 bench（本庫）。二者皆自備，勿倚外殼。
     full_env["PYTHONPATH"] = f"{ROOT}:{VENDOR}"
@@ -242,7 +254,13 @@ def benchmark_alias(alias: str, ctx: dict) -> dict:
     try:
         harness.start()
         result["start"] = "ok"
+        runners = (os.environ.get("HONCHOBENCH_RUNNERS", "").strip()
+                   or "longmem,locomo,beam,oolong,recall")
+        # 文言：molecular/coverage 者以受測者自評，非評系統；決策版闕之，待議。
         for name, cmd in runner_commands(alias, ctx).items():
+            if name not in runners.split(","):
+                print(f"  [{alias}] {name} skipped (filter)")
+                continue
             print(f"  [{alias}] {name} ...", flush=True)
             result[name] = _run_cmd(cmd, full_env, VENDOR)
     except Exception as e:  # noqa: BLE001

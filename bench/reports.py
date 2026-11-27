@@ -62,3 +62,13 @@ def write_results(results: dict[str, dict], out_root: Path) -> None:
         (alias_dir / "SUMMARY.md").write_text(
             f"# {alias}\n\n" + "\n".join(f"- {k}: {v}" for k, v in _extract_metrics(r).items())
         )
+
+    # 文言：recall 之表附於摘要之末；既成之文不減。
+    for alias in results:
+        alias_dir = out_root / alias
+        recall = alias_dir / "recall.json"
+        summary = alias_dir / "SUMMARY.md"
+        if recall.exists():
+            from bench.scoring.recall import render_md  # cheap local import
+            base = summary.read_text() if summary.exists() else ""
+            summary.write_text(base + "\n\n" + render_md(json.loads(recall.read_text())))
