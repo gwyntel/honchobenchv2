@@ -68,9 +68,11 @@ def _yes(answer: dict) -> bool:
 
 
 def _extract_answers(body: dict) -> dict:
-    if isinstance(body, dict) and isinstance(body.get("result"), dict):
+    if not isinstance(body, dict):
+        raise DecisionsJudgeError(f"non-dict decisions payload: {body!r}")
+    if isinstance(body.get("result"), dict):
         body = body["result"]
-    answers = (body or {}).get("answers") or {}
+    answers = body.get("answers") or {}
     if not isinstance(answers, dict) or not answers:
         raise DecisionsJudgeError(
             f"empty or missing answers — judging contract failed: {body!r}")
@@ -118,12 +120,22 @@ def ask(state: dict, questions: dict[str, dict], model: str | None = None,
     answers = _extract_answers(payload)
     out = {}
     for label, answer in answers.items():
+        if not isinstance(answer, dict):
+            raise DecisionsJudgeError(f"answer for {label} is not an object: {answer!r}")
         q = questions.get(label, {})
         if q.get("type") == "noul":
             out[label] = dict(answer, p_yes=_p_yes(answer))
         elif q.get("type") == "score":
             n_levels = len(q.get("criteria", [])) or 10
-            score = float(answer.get("score"))
+            raw = answer.get("score")
+            if raw is None or isinstance(raw, bool):
+                raise DecisionsJudgeError(
+                    f"score answer for {label} missing 'score': {answer!r}")
+            try:
+                score = float(raw)
+            except (TypeError, ValueError):
+                raise DecisionsJudgeError(
+                    f"score answer for {label} not a number: {answer!r}") from None
             if not 0.0 <= score <= n_levels - 1:
                 raise DecisionsJudgeError(f"score {label} out of range: {score}")
             out[label] = dict(answer, score=score)
@@ -133,6 +145,8 @@ def ask(state: dict, questions: dict[str, dict], model: str | None = None,
 
 
 def _ask_sync(state, questions, **kw):               # test seam, real = ask()
+    # 文言：判官皆同步 HTTP，於 async 中直呼必塞事件循環；呼者皆順序 await，
+    # 故為遲延非錯。若欲並行，先移線程，勿直 gather。
     return ask(state, questions, **kw)
 
 
@@ -167,7 +181,16 @@ def judge_fn_recall(state, questions):
     if "covers_fact" not in answers or "overclaims" not in answers:
         raise DecisionsJudgeError(f"recall judge missing labels: {sorted(answers)}")
     covers, over = answers["covers_fact"], answers["overclaims"]
-    score = float(covers["score"])
+    if not isinstance(covers, dict) or not isinstance(over, dict):
+        raise DecisionsJudgeError(
+            f"recall judge answers not objects: {covers!r} / {over!r}")
+    raw = covers.get("score")
+    if raw is None or isinstance(raw, bool):
+        raise DecisionsJudgeError(f"covers_fact score missing: {covers!r}")
+    try:
+        score = float(raw)
+    except (TypeError, ValueError):
+        raise DecisionsJudgeError(f"covers_fact score not a number: {covers!r}") from None
     if not 0.0 <= score <= 2.0:
         raise DecisionsJudgeError(f"covers_fact score out of range: {score}")
     return {
@@ -234,6 +257,10 @@ async def judge_sufficiency(question: str, expected: str, actual: str,
 # beam: rubric nuggets (one request per response) + event order               #
 # --------------------------------------------------------------------------- #
 async def judge_nuggets(response: str, rubric: list[str]) -> dict:
+    if not rubric:
+        # 文言：無題則無問可發；零分而返，勿使空表觸四百。
+        return {"nugget_scores": [], "overall_score": 0.0,
+                "overall_reasoning": "empty rubric — nothing to score"}
     state = {"response": response, "rubric": rubric}
     questions = {
         f"nugget_{i}": {
@@ -266,6 +293,8 @@ async def judge_nuggets(response: str, rubric: list[str]) -> dict:
 
 
 def _order_by_wins(events: list[str], pairwise: dict[tuple[str, str], float]) -> list[str]:
+    # 文言：Copeland 勝數遇循環（甲勝乙、乙勝丙、丙勝甲）則與多數未必合；
+    # 此時序以輸入序決之，非多數一致之序，聊可接受。
     wins = {e: 0.0 for e in events}
     for (a, b), p in pairwise.items():
         if p > PASS_YES:

@@ -13,6 +13,7 @@ import os
 import re
 import sys
 import time
+import urllib.error
 import urllib.request
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -33,6 +34,20 @@ def req(base, method, path, body=None):
         return json.loads(raw) if raw else None
 
 
+def _create_or_exists(base, method, path, body=None):
+    """POST a workspace/peer/session; tolerate 409 (already exists on re-run).
+
+    文言：重跑而物已在，四百零九非錯，容之；然重發之信將重附，
+    故欲精確重跑，仍以新庫為上。
+    """
+    try:
+        return req(base, method, path, body)
+    except urllib.error.HTTPError as e:
+        if e.code == 409:
+            return None
+        raise
+
+
 def _slug(s: str) -> str:
     """Peer ids must match ^[a-zA-Z0-9_-]+$ — slug both sides before comparing."""
     return re.sub(r"[^a-zA-Z0-9_-]", "_", s).strip("_")
@@ -41,10 +56,10 @@ def _slug(s: str) -> str:
 def ingest_and_collect(base, convo, ws):
     target = _slug(convo["target_peer"])
     obs = "observer_agent"
-    req(base, "POST", "/workspaces", {"id": ws, "metadata": {"bench": "enron-recall"}})
-    req(base, "POST", f"/workspaces/{ws}/peers", {"id": obs, "metadata": {"role": "observer"}})
-    req(base, "POST", f"/workspaces/{ws}/peers", {"id": target, "metadata": {}})
-    req(base, "POST", f"/workspaces/{ws}/sessions",
+    _create_or_exists(base, "POST", "/workspaces", {"id": ws, "metadata": {"bench": "enron-recall"}})
+    _create_or_exists(base, "POST", f"/workspaces/{ws}/peers", {"id": obs, "metadata": {"role": "observer"}})
+    _create_or_exists(base, "POST", f"/workspaces/{ws}/peers", {"id": target, "metadata": {}})
+    _create_or_exists(base, "POST", f"/workspaces/{ws}/sessions",
         {"id": convo["conversation_id"],
          "peers": {target: {}, obs: {"observe_others": True}}})
     t0 = datetime(2001, 1, 15, 9, 0, 0, tzinfo=timezone.utc)
@@ -55,7 +70,7 @@ def ingest_and_collect(base, convo, ws):
     for i in range(0, len(msgs), 100):
         req(base, "POST", f"/workspaces/{ws}/sessions/{convo['conversation_id']}/messages",
             {"messages": msgs[i:i + 100]})
-    for _ in range(600):                      # 文言：候隊清，至十分。
+    for _ in range(600):                      # 文言：候隊清，至二十分。
         qs = req(base, "GET", f"/workspaces/{ws}/queue/status") or {}
         if not (isinstance(qs, dict) and qs.get("pending_work_units")):
             break

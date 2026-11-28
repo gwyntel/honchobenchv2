@@ -3,7 +3,10 @@
 set -uo pipefail
 cd "$(dirname "$0")/.." || exit 1            # repo root
 
+LOG="${1:-bench-run.log}"                     # 文言：日誌可指名，launch-2 以此別之。
+[ -f .bench_plexus_key ] || { echo "ERROR: .bench_plexus_key missing — create it with your dedicated Plexus bench key (or run setup_db.sh with BENCH_API_KEY set)" >&2; exit 1; }
 KEY="$(cat .bench_plexus_key)"
+[ -n "$KEY" ] || { echo "ERROR: .bench_plexus_key is empty" >&2; exit 1; }
 export PLEXUS_API_KEY="$KEY"
 export OPENAI_API_KEY="$KEY"
 export LLM_OPENAI_COMPATIBLE_API_KEY="$KEY"
@@ -24,7 +27,7 @@ python3 scripts/patch_honcho.py _vendor/honcho --strict || exit 1
 
 mkdir -p reports
 rm -f "reports/${HONCHOBENCH_ALIASES%%,*}/raw.json"
-setsid python3 -m bench.run > bench-run.log 2>&1 &
+setsid python3 -m bench.run > "$LOG" 2>&1 &
 BENCH=$!
 while kill -0 "$BENCH" 2>/dev/null; do
   if [ -f "reports/${HONCHOBENCH_ALIASES%%,*}/raw.json" ]; then

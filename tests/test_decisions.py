@@ -152,5 +152,52 @@ class TestJudgeAdapters(unittest.TestCase):
         self.assertEqual(ev, ["b", "a", "c"])
 
 
+class TestTypedFailures(unittest.TestCase):
+    """Review #1 findings 4–6: malformed judge answers fail typed, never raw."""
+
+    def test_non_dict_payload_is_typed(self):
+        for bad in ([{"answers": {}}], "answers", None, 42):
+            with self.assertRaises(bd.DecisionsJudgeError):
+                bd._extract_answers(bad)
+
+    def test_score_answer_missing_score_is_typed(self):
+        def fake_urlopen(req, timeout):
+            return FakeResponse({"answers": {"s": {"type": "score"}}})
+        bd._urlopen = fake_urlopen
+        with self.assertRaises(bd.DecisionsJudgeError):
+            bd.ask({}, {"s": {"type": "score", "criteria": ["a", "b", "c"]}},
+                   model="m1", base_url="https://g/v1", key="k")
+
+    def test_score_answer_not_a_number_is_typed(self):
+        def fake_urlopen(req, timeout):
+            return FakeResponse({"answers": {"s": {"type": "score", "score": "high"}}})
+        bd._urlopen = fake_urlopen
+        with self.assertRaises(bd.DecisionsJudgeError):
+            bd.ask({}, {"s": {"type": "score", "criteria": ["a", "b", "c"]}},
+                   model="m1", base_url="https://g/v1", key="k")
+
+    def test_score_answer_not_an_object_is_typed(self):
+        def fake_urlopen(req, timeout):
+            return FakeResponse({"answers": {"s": "two"}})
+        bd._urlopen = fake_urlopen
+        with self.assertRaises(bd.DecisionsJudgeError):
+            bd.ask({}, {"s": {"type": "score", "criteria": ["a", "b", "c"]}},
+                   model="m1", base_url="https://g/v1", key="k")
+
+    def test_recall_covers_missing_score_is_typed(self):
+        bd._ask_sync = lambda s, q, **kw: {"covers_fact": {"type": "score"},
+                                           "overclaims": {"noul": 0.1}}
+        with self.assertRaises(bd.DecisionsJudgeError):
+            bd.judge_fn_recall({"conclusion": {"content": "x"}, "fact": {"text": "y"}}, None)
+
+    def test_empty_rubric_scores_zero_without_a_request(self):
+        def boom(state, questions, **kw):
+            raise AssertionError("empty rubric must not POST")
+        bd._ask_sync = boom
+        v = bd._run(bd.judge_nuggets(response="r", rubric=[]))
+        self.assertEqual(v, {"nugget_scores": [], "overall_score": 0.0,
+                             "overall_reasoning": "empty rubric — nothing to score"})
+
+
 if __name__ == "__main__":
     unittest.main()

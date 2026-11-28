@@ -17,9 +17,12 @@ Env contract:
     HONCHOBENCH_LIMIT        optional per-runner cap for smoke runs
     HONCHOBENCH_OUT          report dir (default reports/)
 
-Judge keys (read from process env, see docs/BENCH_RUNNER_SPEC.md §3):
-    OPENAI_API_KEY, LLM_OPENAI_COMPATIBLE_BASE_URL/API_KEY, BEAM_JUDGE_MODEL,
-    LONGMEM_JUDGE_MODEL, LOCOMO_JUDGE_MODEL, LLM_ANTHROPIC_API_KEY, OPENROUTER_API_KEY
+Judge keys (decision models via Plexus /v1/decisions, not chat judges):
+    HONCHOBENCH_DECISION_MODEL (default cloudflare/clef-flash),
+    HONCHOBENCH_BASE_URL, PLEXUS_API_KEY (via HONCHOBENCH_API_KEY_ENV).
+    The legacy chat-judge vars (BEAM_JUDGE_MODEL, LONGMEM_JUDGE_MODEL,
+    LOCOMO_JUDGE_MODEL) are superseded — the vendored runners are patched
+    (scripts/patch_honcho.py) to route judging through decision models.
 
 The model-under-test is the alias (set on every honcho role). The judge models
 are separate (routed through Plexus via scripts/patch_honcho.py + the env vars
@@ -57,6 +60,14 @@ DEFAULT_HONCHO_PORT = 8000
 def parse_aliases() -> list[str]:
     raw = os.environ.get("HONCHOBENCH_ALIASES", "")
     return [a.strip() for a in raw.split(",") if a.strip()]
+
+
+def _parse_runners(raw: str) -> set[str]:
+    """Split HONCHOBENCH_RUNNERS on commas, stripping whitespace.
+
+    文言：逗號之旁或有空格，不去之則名不符而誤跳。
+    """
+    return {r.strip() for r in raw.split(",") if r.strip()}
 
 
 def _limit() -> str | None:
@@ -202,11 +213,15 @@ class Harness:
         self._log_fh = None
 
     def start(self) -> None:
-        # 文言：殘器未除而起新棧，必沿舊名而認之；先清，後待埠空，方起。
-        if _harness_containers():
-            _wait_no_harness_containers(timeout=60)
-        _wait_ports_free([5433, 6379, self.port], timeout=60)
         mode = os.environ.get("HONCHOBENCH_START", "harness")
+        if mode == "manual":
+            # 文言：手動之庫既備，5433/6379 當忙；唯待接口之埠，勿待庫。
+            _wait_ports_free([self.port], timeout=60)
+        else:
+            # 文言：殘器未除而起新棧，必沿舊名而認之；先清，後待埠空，方起。
+            if _harness_containers():
+                _wait_no_harness_containers(timeout=60)
+            _wait_ports_free([5433, 6379, self.port], timeout=60)
         if mode == "manual":
             # Pre-provisioned DB; start API + deriver directly.
             subprocess.run(
@@ -245,6 +260,7 @@ class Harness:
         raise TimeoutError(f"honcho not ready on :{self.port} within {timeout}s")
 
     def stop(self) -> None:
+        mode = os.environ.get("HONCHOBENCH_START", "harness")
         if self.proc and self.proc.poll() is None:
             self.proc.send_signal(signal.SIGINT)
             try:
@@ -255,8 +271,16 @@ class Harness:
         subprocess.run(["pkill", "-f", "uvicorn src.main:app"], capture_output=True)
         subprocess.run(["pkill", "-f", "python -m src.deriver"], capture_output=True)
         # 文言：拆棧未竟而返，則次別名起而爭之；待器盡除、埠盡釋，方返。
-        _wait_no_harness_containers(timeout=120)
-        _wait_ports_free([5433, 6379, self.port], timeout=120)
+        # 手動之庫當留，勿待其埠；唯待接口之埠。
+        try:
+            if mode == "manual":
+                _wait_ports_free([self.port], timeout=120)
+            else:
+                _wait_no_harness_containers(timeout=120)
+                _wait_ports_free([5433, 6379, self.port], timeout=120)
+        except TimeoutError as e:
+            # 文言：拆棧之待不得奪整輪之果；記之，令次別名起時自驗。
+            print(f"warning: harness teardown wait timed out: {e}", file=sys.stderr)
         # 文言：收檔，免得句柄洩漏。
         if self._log_fh:
             try:
@@ -303,11 +327,12 @@ def benchmark_alias(alias: str, ctx: dict) -> dict:
     try:
         harness.start()
         result["start"] = "ok"
-        runners = (os.environ.get("HONCHOBENCH_RUNNERS", "").strip()
-                   or "longmem,locomo,beam,oolong,recall")
+        runners = _parse_runners(
+            os.environ.get("HONCHOBENCH_RUNNERS", "").strip()
+            or "longmem,locomo,beam,oolong,recall")
         # 文言：molecular/coverage 者以受測者自評，非評系統；決策版闕之，待議。
         for name, cmd in runner_commands(alias, ctx).items():
-            if name not in runners.split(","):
+            if name not in runners:
                 print(f"  [{alias}] {name} skipped (filter)")
                 continue
             print(f"  [{alias}] {name} ...", flush=True)

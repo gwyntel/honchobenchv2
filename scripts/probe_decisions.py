@@ -6,7 +6,7 @@ import time
 import urllib.request
 
 BASE = "https://plexus.nebulosa-bass.ts.net/v1"
-KEY = open(os.path.expanduser("~/honchobenchv2/.bench_plexus_key")).read().strip()
+KEY = open(os.path.join(os.path.dirname(__file__), "..", ".bench_plexus_key")).read().strip()
 
 STATE = {
     "conclusion": {"content": "Kenneth Lay was the CEO of Enron until 2002."},
