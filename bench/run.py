@@ -31,6 +31,7 @@ from __future__ import annotations
 import json
 import os
 import signal
+import socket
 import subprocess
 import sys
 import time
@@ -147,6 +148,47 @@ def runner_commands(alias: str, ctx: dict) -> dict[str, list[str]]:
 # ---------------------------------------------------------------------------
 # Harness lifecycle
 # ---------------------------------------------------------------------------
+def _port_busy(port: int) -> bool:
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=1):
+            return True
+    except OSError:
+        return False
+
+
+def _harness_containers() -> list[str]:
+    proc = subprocess.run(
+        ["docker", "ps", "-q", "--filter", "name=honcho_harness"],
+        capture_output=True, text=True)
+    return proc.stdout.split()
+
+
+def _wait_ports_free(ports: list[int], timeout: int = 120) -> None:
+    # 文言：前任未退而後任即起，必爭埠而壞庫；故待其盡釋而後行。
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if not any(_port_busy(p) for p in ports):
+            return
+        time.sleep(2)
+    busy = [p for p in ports if _port_busy(p)]
+    raise TimeoutError(f"harness ports still busy after {timeout}s: {busy}")
+
+
+def _wait_no_harness_containers(timeout: int = 120) -> None:
+    # 文言：同名之器未除，後起者必認舊器為新，庫遂亡於拆建之間。
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if not _harness_containers():
+            return
+        time.sleep(2)
+    stale = _harness_containers()
+    if stale:
+        subprocess.run(["docker", "rm", "-f", *stale], capture_output=True)
+        time.sleep(2)
+    if _harness_containers():
+        raise TimeoutError(f"harness containers still present after {timeout}s: {stale}")
+
+
 class Harness:
     """Launch + tear down the honcho stack for one alias."""
 
@@ -160,6 +202,10 @@ class Harness:
         self._log_fh = None
 
     def start(self) -> None:
+        # 文言：殘器未除而起新棧，必沿舊名而認之；先清，後待埠空，方起。
+        if _harness_containers():
+            _wait_no_harness_containers(timeout=60)
+        _wait_ports_free([5433, 6379, self.port], timeout=60)
         mode = os.environ.get("HONCHOBENCH_START", "harness")
         if mode == "manual":
             # Pre-provisioned DB; start API + deriver directly.
@@ -208,6 +254,9 @@ class Harness:
         # manual mode teardown
         subprocess.run(["pkill", "-f", "uvicorn src.main:app"], capture_output=True)
         subprocess.run(["pkill", "-f", "python -m src.deriver"], capture_output=True)
+        # 文言：拆棧未竟而返，則次別名起而爭之；待器盡除、埠盡釋，方返。
+        _wait_no_harness_containers(timeout=120)
+        _wait_ports_free([5433, 6379, self.port], timeout=120)
         # 文言：收檔，免得句柄洩漏。
         if self._log_fh:
             try:
