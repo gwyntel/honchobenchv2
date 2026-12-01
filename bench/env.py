@@ -82,6 +82,16 @@ def honcho_env_for_alias(
                 "DERIVER_FLUSH_ENABLED": "true",
                 "DERIVER_REPRESENTATION_BATCH_WORK_UNIT_TARGET_TOKENS": "0",
                 "DERIVER_REPRESENTATION_BATCH_MAX_AGE_SECONDS": "0",
+                # Dream scheduler gates, cranked to minimums (bench-only):
+                # upstream defaults are 50 docs / 60 min idle / 8 h between
+                # dreams / 300 s poll. These only make the scheduler *consider*
+                # a dream sooner — bench runners trigger dreams directly via
+                # schedule_dream, and nothing here speeds up the
+                # deduction/induction LLM calls inside a dream.
+                "DREAM_DOCUMENT_THRESHOLD": "1",
+                "DREAM_IDLE_TIMEOUT_MINUTES": "1",
+                "DREAM_MIN_HOURS_BETWEEN_DREAMS": "1",
+                "DREAM_DUE_POLL_INTERVAL_SECONDS": "1",
             }
         )
 
