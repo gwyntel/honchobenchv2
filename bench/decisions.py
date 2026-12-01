@@ -13,6 +13,8 @@ import urllib.error
 import urllib.request
 from typing import Any
 
+from bench.budget import JudgeSkipped, check_budget  # noqa: F401  (re-exported for patch call sites)
+
 # 文言：閾值聚此，勿散。
 PASS_YES = 0.5            # noul P(yes) > this -> yes-style verdict
 DECISIVE_YES = 1.0        # 文言：唯決斷之「是」為通過；居中者，疑也。
@@ -80,15 +82,22 @@ def _extract_answers(body: dict) -> dict:
 
 
 def ask(state: dict, questions: dict[str, dict], model: str | None = None,
-        base_url: str | None = None, key: str | None = None) -> dict:
+        base_url: str | None = None, key: str | None = None,
+        judge: str = "unknown", counter=None) -> dict:
     """POST /v1/decisions once; return answers keyed by question label.
 
     Adds `p_yes` to every noul answer and validates score answers against
     their criteria length. Retries transport errors only — never empties.
+    The state is budget-checked first (bench.budget): over-budget states
+    raise JudgeSkipped and are never POSTed, so the backend can never
+    silently truncate a judge state. The model is resolved BEFORE the
+    budget check so the estimate uses the tokenizer + server formula of
+    the model actually serving the row (clef vs Rune).
     """
     model = model or os.environ.get("HONCHOBENCH_DECISION_MODEL", DEFAULT_MODEL)
     base_url = (base_url or os.environ.get("HONCHOBENCH_BASE_URL", DEFAULT_BASE_URL)).rstrip("/")
     key = key or os.environ.get("PLEXUS_API_KEY", "")
+    check_budget(state, questions, judge, counter=counter, model=model)
     body = json.dumps({"model": model, "state": state, "questions": questions}).encode()
     payload: Any = None
     last: Exception | None = None
@@ -177,7 +186,7 @@ def _wire_questions(questions: dict | None = None) -> dict:
 
 def judge_fn_recall(state, questions):
     """Adapter matching recall.py's contract: score 0..2, probability 0..1."""
-    answers = _ask_sync(state, _wire_questions(questions))
+    answers = _ask_sync(state, _wire_questions(questions), judge="recall")
     if "covers_fact" not in answers or "overclaims" not in answers:
         raise DecisionsJudgeError(f"recall judge missing labels: {sorted(answers)}")
     covers, over = answers["covers_fact"], answers["overclaims"]
@@ -219,7 +228,7 @@ async def judge_contains(question: str, expected: str, actual: str) -> dict:
             },
         },
     }
-    answers = _ask_sync(state, questions)
+    answers = _ask_sync(state, questions, judge="longmem")
     answer = answers["contains_answer"]
     return {"passed": _yes(answer), "reasoning": f"noul={_raw_p(answer)}"}
 
@@ -235,17 +244,21 @@ async def judge_sufficiency(question: str, expected: str, actual: str,
         "sufficient": {
             "type": "noul",
             "instructions": (
-                "Judging only from `response`: is it sufficient to answer "
-                "`question` as `expected_answer` requires? Lenient about extra "
-                "context; strict about missing or contradicting content."
+                "Is `response` sufficient to answer `question` as "
+                "`expected_answer` requires? Check the response against "
+                "`evidence_context` — the ground-truth evidence turns for "
+                "this question: the response must carry the substance the "
+                "evidence supports, not merely something plausible about "
+                "the topic. Lenient about extra context; strict about "
+                "missing or contradicting content."
             ),
             "criteria": {
-                "true": "`response` addresses `question` with the needed substance.",
-                "false": "`response` lacks needed substance or is off-topic.",
+                "true": "`response` addresses `question` with the substance `evidence_context` supports.",
+                "false": "`response` lacks needed substance, contradicts `evidence_context`, or is off-topic.",
             },
         },
     }
-    answers = _ask_sync(state, questions)
+    answers = _ask_sync(state, questions, judge="locomo")
     answer = answers["sufficient"]
     passed = _yes(answer)
     return {"passed": passed, "reasoning": f"noul={_raw_p(answer)}",
@@ -256,24 +269,70 @@ async def judge_sufficiency(question: str, expected: str, actual: str,
 # --------------------------------------------------------------------------- #
 # beam: rubric nuggets (one request per response) + event order               #
 # --------------------------------------------------------------------------- #
-async def judge_nuggets(response: str, rubric: list[str]) -> dict:
+async def judge_nuggets(response: str, rubric: list[str], *, question: str) -> dict:
+    """Beam rubric nuggets + the upstream responsiveness gate, one request.
+
+    The state carries `question` (dropped in the first decision-model cut,
+    which made the judge unable to tell a response that satisfies the
+    nuggets while answering a *different* question). The same request asks
+    one extra noul, `responsive`: the gate lives in CODE, not in the model
+    — a non-responsive response scores 0.0 on every nugget, mirroring the
+    upstream chat judge ("If the response does not address the QUESTION,
+    score 0.0 for all criteria and stop"). Negative-constraint nuggets
+    likewise count as satisfied only when the response is responsive AND
+    the prohibited element is absent.
+    """
     if not rubric:
         # 文言：無題則無問可發；零分而返，勿使空表觸四百。
         return {"nugget_scores": [], "overall_score": 0.0,
-                "overall_reasoning": "empty rubric — nothing to score"}
-    state = {"response": response, "rubric": rubric}
+                "overall_reasoning": "empty rubric — nothing to score",
+                "responsive": None}
+    state = {"question": question, "response": response, "rubric": rubric}
     questions = {
-        f"nugget_{i}": {
+        "responsive": {
+            "type": "noul",
+            "instructions": (
+                "Does `response` address `question` at all — does it "
+                "attempt to answer what `question` asks, even imperfectly? "
+                "Answer yes if the response is on-topic with respect to "
+                "`question`; no if it answers a different question, evades, "
+                "or is off-topic."
+            ),
+            "criteria": {
+                "true": "`response` addresses `question`.",
+                "false": "`response` does not address `question`.",
+            },
+        },
+    }
+    for i, nugget in enumerate(rubric):
+        questions[f"nugget_{i}"] = {
             "type": "score",
             "instructions": (
-                f"Judging only from `response`: does it satisfy rubric nugget "
-                f"«{nugget}»? Pick the level that names the response's situation."
+                f"Judging `response` as an answer to `question`: does it "
+                f"satisfy rubric nugget «{nugget}»? Pick the level that "
+                "names the response's situation. A nugget that forbids "
+                "something counts as satisfied only if the response is "
+                "responsive to `question` AND the prohibited element is absent."
             ),
             "criteria": NUGGET_LEVELS,
         }
-        for i, nugget in enumerate(rubric)
-    }
-    answers = _ask_sync(state, questions)
+    answers = _ask_sync(state, questions, judge="beam-nuggets")
+    responsive_answer = answers.get("responsive")
+    if responsive_answer is None:
+        raise DecisionsJudgeError("responsive missing from answers")
+    responsive = _yes(responsive_answer)
+    if not responsive:
+        # 文言：不應題者，眾礫皆零；門在碼中，不在模型。
+        return {
+            "nugget_scores": [
+                {"nugget_index": i + 1, "score": 0.0,
+                 "reasoning": "unresponsive — gated to 0.0"}
+                for i in range(len(rubric))],
+            "overall_score": 0.0,
+            "overall_reasoning": "decision-model nugget scoring (v2): "
+                                 "response does not address the question",
+            "responsive": False,
+        }
     scores = []
     for i in range(len(rubric)):
         a = answers.get(f"nugget_{i}")
@@ -289,6 +348,7 @@ async def judge_nuggets(response: str, rubric: list[str]) -> dict:
              "reasoning": f"score={s}"} for i, s in enumerate(scores)],
         "overall_score": sum(scores) / len(scores) if scores else 0.0,
         "overall_reasoning": "decision-model nugget scoring (v2)",
+        "responsive": True,
     }
 
 
@@ -304,18 +364,26 @@ def _order_by_wins(events: list[str], pairwise: dict[tuple[str, str], float]) ->
     return sorted(events, key=lambda e: (-wins[e], events.index(e)))
 
 
-async def extract_event_order(response: str, expected_events: list[str]) -> list[str]:
-    """Membership noul per event + pairwise 'before' noul, ONE request. Order in code."""
+async def extract_event_order(response: str, expected_events: list[str], *, question: str) -> list[str]:
+    """Membership noul per event + pairwise 'before' noul, ONE request. Order in code.
+
+    The state carries `question` (upstream passed it; the first
+    decision-model cut dropped it). It disambiguates when a response
+    mentions events in multiple contexts: membership and order are judged
+    as part of answering `question`, not anywhere in the text.
+    """
+    state = {"question": question, "response": response}
     questions: dict[str, dict] = {}
     for i, ev in enumerate(expected_events):
         questions[f"mentions_{i}"] = {
             "type": "noul",
             "instructions": (
-                f"Does `response` state the event «{ev}»? Answer yes if the event "
-                "is mentioned in any wording; no if it is absent."
+                f"Does `response` state the event «{ev}» in the course of "
+                f"answering `question`? Answer yes if the event is mentioned "
+                "in any wording while addressing `question`; no if it is absent."
             ),
             "criteria": {
-                "true": f"`response` states the event «{ev}».",
+                "true": f"`response` states the event «{ev}» while answering `question`.",
                 "false": f"`response` does not state the event «{ev}».",
             },
         }
@@ -326,16 +394,17 @@ async def extract_event_order(response: str, expected_events: list[str]) -> list
             questions[f"before_{i}_{j}"] = {
                 "type": "noul",
                 "instructions": (
-                    f"In the order that `response` presents them: does it state "
-                    f"the event «{a}» before it states the event «{b}»? If only "
-                    "one is stated, answer no."
+                    f"In the order that `response` presents them while "
+                    f"answering `question`: does it state the event «{a}» "
+                    f"before it states the event «{b}»? If only one is "
+                    "stated, answer no."
                 ),
                 "criteria": {
                     "true": f"«{a}» is stated before «{b}» in `response`.",
                     "false": f"«{b}» is stated first, or either one is absent.",
                 },
             }
-    answers = _ask_sync({"response": response}, questions)
+    answers = _ask_sync(state, questions, judge="beam-event-order")
     # 文言：缺答即敗，勿以零充。
     mentioned = []
     for i, ev in enumerate(expected_events):

@@ -23,6 +23,15 @@ Judge keys (decision models via Plexus /v1/decisions, not chat judges):
     The legacy chat-judge vars (BEAM_JUDGE_MODEL, LONGMEM_JUDGE_MODEL,
     LOCOMO_JUDGE_MODEL) are superseded — the vendored runners are patched
     (scripts/patch_honcho.py) to route judging through decision models.
+    Clef-style budget: HONCHOBENCH_JUDGE_MAX_INPUT_TOKENS (default 14248
+    estimated server input tokens; over-budget rows terminal-skip, see
+    bench/budget.py), HONCHOBENCH_CLEF_TOKENIZER_JSON (real clef
+    tokenizer.json for exact counts; HONCHOBENCH_RUNE_TOKENIZER_JSON for
+    Rune rows — one tokenizer per judge model, else conservative chars
+    fallback with a warning).
+    Clef-style auth: PLEXUS_ADMIN_KEY (env only) makes launch.sh issue a
+    scoped per-run key (scripts/bench_key.py) and revoke it at run end;
+    without it the static .bench_plexus_key is used with a warning.
 
 The model-under-test is the alias (set on every honcho role). The judge models
 are separate (routed through Plexus via scripts/patch_honcho.py + the env vars

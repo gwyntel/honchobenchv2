@@ -31,6 +31,45 @@ def _extract_metrics(alias_result: dict) -> dict[str, str]:
     return metrics
 
 
+def count_skipped_verdicts(obj) -> int:
+    """Count skip-marked judge verdicts anywhere in a runner JSON blob.
+
+    Clef-style: over-budget rows are terminal-skipped, never silently
+    scored 0. The patched vendored judges return ``{"skipped": True, ...}``
+    verdicts (beam) or carry the flag in the judgment dict (longmem /
+    locomo); the recall scorer reports ``n_skipped`` separately. This
+    walker counts them wherever they land in the runner JSONs so the
+    report shows the skip outcome next to the headline numbers.
+    """
+    if isinstance(obj, dict):
+        return (1 if obj.get("skipped") is True else 0) + sum(
+            count_skipped_verdicts(v) for v in obj.values())
+    if isinstance(obj, list):
+        return sum(count_skipped_verdicts(v) for v in obj)
+    return 0
+
+
+def runner_skip_counts(alias_dir: Path) -> dict[str, int]:
+    """Per-runner skip counts from the runner JSON files on disk."""
+    out: dict[str, int] = {}
+    for name in ("longmem", "locomo", "beam", "oolong", "recall"):
+        path = alias_dir / f"{name}.json"
+        if not path.exists():
+            continue
+        try:
+            blob = json.loads(path.read_text())
+        except (OSError, ValueError):
+            continue
+        # recall.json carries n_skipped natively; the rest carry skip flags.
+        if name == "recall":
+            n = blob.get("n_skipped", 0) if isinstance(blob, dict) else 0
+        else:
+            n = count_skipped_verdicts(blob)
+        if n:
+            out[name] = n
+    return out
+
+
 def write_results(results: dict[str, dict], out_root: Path) -> None:
     out_root.mkdir(parents=True, exist_ok=True)
     (out_root / "results.json").write_text(json.dumps(results, indent=2))
@@ -51,6 +90,10 @@ def write_results(results: dict[str, dict], out_root: Path) -> None:
                 lines.append(f"- **{runner_name}**: exit={rr.get('exit_code', '?')}")
             else:
                 lines.append(f"- **{runner_name}**: {rr}")
+        skips = runner_skip_counts(out_root / alias)
+        if skips:
+            lines.append("- **judge skips (over budget, terminal — not scored 0):** "
+                         + ", ".join(f"{k}={v}" for k, v in skips.items()))
         lines.append("")
 
     (out_root / "results.md").write_text("\n".join(lines))
@@ -62,6 +105,10 @@ def write_results(results: dict[str, dict], out_root: Path) -> None:
         alias_dir.mkdir(parents=True, exist_ok=True)
         text = (f"# {alias}\n\n"
                 + "\n".join(f"- {k}: {v}" for k, v in _extract_metrics(r).items()))
+        skips = runner_skip_counts(alias_dir)
+        if skips:
+            text += ("\n\n- judge skips (over budget, terminal): "
+                     + ", ".join(f"{k}={v}" for k, v in skips.items()))
         recall = alias_dir / "recall.json"
         if recall.exists():
             from bench.scoring.recall import render_md  # cheap local import

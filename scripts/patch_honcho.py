@@ -547,6 +547,315 @@ PATCHES = [
         '        # 文言：判事既敗，逕拋；勿以零分充數。\n'
         '        raise',
     ),
+
+    # ------------------------------------------------------------------ #
+    # Clef-style judging (branch clef-style-judging). Follow-up blocks:  #
+    # their old-strings are the REPLACEMENT text of the decision-model    #
+    # blocks above, so they apply both on a fresh tree (earlier block in  #
+    # this same run) and on a tree already patched by decision-judgers.   #
+    #   * beam nuggets gets the question back + the upstream              #
+    #     responsiveness gate (overall 0.0 when unresponsive);            #
+    #   * event order gets the question back for disambiguation;         #
+    #   * every judge converts an over-budget state (JudgeSkipped) into  #
+    #     a skip-marked verdict dict instead of failing the run;         #
+    #   * beam.py / beam_common.py exclude skipped rows from ability     #
+    #     averages and count them in the JSON summary; a fully-skipped    #
+    #     conversation's overall_score is None (never 0.0) and the        #
+    #     headline overall_average_score excludes it (None when nothing  #
+    #     was judged at all). longmem/locomo headline rates do NOT yet   #
+    #     exclude skips — their skip-marked verdicts land in the runner  #
+    #     JSONs and bench.reports counts them; wiring their aggregation  #
+    #     is the follow-up slice (see docs/CLEF_STYLE_JUDGING.md).       #
+    # ------------------------------------------------------------------ #
+    (
+        # 文言：越預算者記跳過，勿以未判充未中。
+        "longmem_common.py",
+        '        from bench.decisions import judge_contains  # via PYTHONPATH (v2 repo root)\n'
+        '        # 文言：以決策模型代對話判官。\n'
+        '        v = await judge_contains(\n'
+        '            question=question,\n'
+        '            expected=expected_answer,\n'
+        '            actual=actual_response,\n'
+        '        )\n'
+        '        return {"passed": v["passed"], "reasoning": v["reasoning"]}',
+        '        from bench.decisions import judge_contains, JudgeSkipped  # via PYTHONPATH (v2 repo root)\n'
+        '        # 文言：以決策模型代對話判官；唯越預算者記跳過。\n'
+        '        try:\n'
+        '            v = await judge_contains(\n'
+        '                question=question,\n'
+        '                expected=expected_answer,\n'
+        '                actual=actual_response,\n'
+        '            )\n'
+        '        except JudgeSkipped as e:\n'
+        '            return {"passed": None,\n'
+        '                    "reasoning": f"judge skipped (over budget): {e}",\n'
+        '                    "skipped": True, "skip_reason": str(e),\n'
+        '                    "estimated_tokens": e.estimated_tokens,\n'
+        '                    "budget_tokens": e.budget_tokens}\n'
+        '        return {"passed": v["passed"], "reasoning": v["reasoning"]}',
+    ),
+    (
+        # 文言：越預算者記跳過，勿以未判充未中。
+        "locomo_common.py",
+        '        from bench.decisions import judge_sufficiency  # via PYTHONPATH\n'
+        '        # 文言：以決策模型代對話判官；無降級。\n'
+        '        v = await judge_sufficiency(\n'
+        '            question=question,\n'
+        '            expected=expected_answer,\n'
+        '            actual=actual_response,\n'
+        '            evidence=evidence_context,\n'
+        '        )\n'
+        '        return {\n'
+        '            "passed": v["passed"],\n'
+        '            "reasoning": v["reasoning"],\n'
+        '            "arguments_for_sufficient": v["arguments_for_sufficient"],\n'
+        '            "arguments_for_insufficient": v["arguments_for_insufficient"],\n'
+        '        }',
+        '        from bench.decisions import judge_sufficiency, JudgeSkipped  # via PYTHONPATH\n'
+        '        # 文言：以決策模型代對話判官；無降級；唯越預算者記跳過。\n'
+        '        try:\n'
+        '            v = await judge_sufficiency(\n'
+        '                question=question,\n'
+        '                expected=expected_answer,\n'
+        '                actual=actual_response,\n'
+        '                evidence=evidence_context,\n'
+        '            )\n'
+        '        except JudgeSkipped as e:\n'
+        '            return {"passed": None,\n'
+        '                    "reasoning": f"judge skipped (over budget): {e}",\n'
+        '                    "arguments_for_sufficient": "",\n'
+        '                    "arguments_for_insufficient": "",\n'
+        '                    "skipped": True, "skip_reason": str(e),\n'
+        '                    "estimated_tokens": e.estimated_tokens,\n'
+        '                    "budget_tokens": e.budget_tokens}\n'
+        '        return {\n'
+        '            "passed": v["passed"],\n'
+        '            "reasoning": v["reasoning"],\n'
+        '            "arguments_for_sufficient": v["arguments_for_sufficient"],\n'
+        '            "arguments_for_insufficient": v["arguments_for_insufficient"],\n'
+        '        }',
+    ),
+    (
+        # 文言：礫判須見其問；不應題者，眾礫皆零；越預算者記跳過。
+        "beam_common.py",
+        '        from bench.decisions import judge_nuggets  # via PYTHONPATH\n'
+        '        # 文言：一請求判眾礫（規則二）；無零分降級，敗則拋。\n'
+        '        return await judge_nuggets(response=actual_response, rubric=list(rubric))\n',
+        '        from bench.decisions import judge_nuggets, JudgeSkipped  # via PYTHONPATH\n'
+        '        # 文言：一請求判眾礫（規則二）；無零分降級，敗則拋；唯越預算者記跳過。\n'
+        '        try:\n'
+        '            return await judge_nuggets(response=actual_response, rubric=list(rubric), question=question)\n'
+        '        except JudgeSkipped as e:\n'
+        '            return {"nugget_scores": None, "overall_score": None,\n'
+        '                    "overall_reasoning": f"judge skipped (over budget): {e}",\n'
+        '                    "skipped": True, "skip_reason": str(e),\n'
+        '                    "estimated_tokens": e.estimated_tokens,\n'
+        '                    "budget_tokens": e.budget_tokens}\n',
+    ),
+    (
+        # 文言：事件之序須見其問；越預算者記跳過。
+        "beam_common.py",
+        '        from bench.decisions import extract_event_order  # via PYTHONPATH\n'
+        '        # 文言：成員之問與先後之對，一請同發；序由碼定（規則二、十）。\n'
+        '        raw_events: list[str] = await extract_event_order(actual_response, rubric)',
+        '        from bench.decisions import extract_event_order, JudgeSkipped  # via PYTHONPATH\n'
+        '        # 文言：成員之問與先後之對，一請同發；序由碼定（規則二、十）；越預算者記跳過。\n'
+        '        try:\n'
+        '            raw_events: list[str] = await extract_event_order(actual_response, rubric, question=question)\n'
+        '        except JudgeSkipped as e:\n'
+        '            return {"kendall_tau_b": None, "extracted_events": [], "alignment": [],\n'
+        '                    "overall_score": None,\n'
+        '                    "overall_reasoning": f"judge skipped (over budget): {e}",\n'
+        '                    "skipped": True, "skip_reason": str(e),\n'
+        '                    "estimated_tokens": e.estimated_tokens, "budget_tokens": e.budget_tokens}',
+    ),
+    (
+        # 文言：跳過者分不入均，唯計其數；分闕者不及格亦不算敗。
+        "beam.py",
+        '            score = judgment.get("overall_score", 0.0)\n'
+        '            reasoning = judgment.get("overall_reasoning", "")\n'
+        '\n'
+        '            question_result: QuestionResult = {\n'
+        '                "question": question,\n'
+        '                "answer": answer,\n'
+        '                "actual_response": actual_response,\n'
+        '                "memory_ability": ability,\n'
+        '                "rubric": rubric,\n'
+        '                "nugget_scores": nugget_scores,\n'
+        '                "score": score,\n'
+        '                "passed": score >= 0.5,\n'
+        '                "reasoning": reasoning,\n'
+        '            }\n',
+        '            skipped = bool(judgment.get("skipped"))\n'
+        '            score = judgment.get("overall_score") if not skipped else None\n'
+        '            if score is None and not skipped:\n'
+        '                score = 0.0\n'
+        '\n'
+        '            reasoning = judgment.get("overall_reasoning", "")\n'
+        '\n'
+        '            question_result: QuestionResult = {\n'
+        '                "question": question,\n'
+        '                "answer": answer,\n'
+        '                "actual_response": actual_response,\n'
+        '                "memory_ability": ability,\n'
+        '                "rubric": rubric,\n'
+        '                "nugget_scores": nugget_scores,\n'
+        '                "score": score,\n'
+        '                "passed": score is not None and score >= 0.5,\n'
+        '                "reasoning": reasoning,\n'
+        '                "skipped": skipped,\n'
+        '                "skip_reason": judgment.get("skip_reason", ""),\n'
+        '                "estimated_tokens": judgment.get("estimated_tokens"),\n'
+        '                "budget_tokens": judgment.get("budget_tokens"),\n'
+        '            }\n',
+    ),
+    (
+        # 文言：跳過者印 SKIP，勿以零分示人。
+        "beam.py",
+        '            status = "PASS" if score >= 0.5 else "FAIL"\n'
+        '            print(f"    [{ability}] Q{q_idx + 1} Score: {score:.2f} [{status}]")\n'
+        '            if score < 0.5 and reasoning:\n',
+        '            status = "SKIP" if skipped else ("PASS" if score >= 0.5 else "FAIL")\n'
+        '            shown = f"{score:.2f}" if score is not None else "skipped"\n'
+        '            print(f"    [{ability}] Q{q_idx + 1} Score: {shown} [{status}]")\n'
+        '\n'
+        '            if not skipped and score is not None and score < 0.5 and reasoning:\n',
+    ),
+    (
+        # 文言：能均唯計已判者；全跳之能，不入均。
+        "beam_common.py",
+        'def calculate_ability_scores(\n'
+        '    question_results: list[QuestionResult],\n'
+        ') -> dict[str, float]:\n'
+        '    """Calculate average scores by memory ability."""\n'
+        '    ability_totals: dict[str, list[float]] = {}\n'
+        '    for qr in question_results:\n'
+        '        ability = qr["memory_ability"]\n'
+        '        if ability not in ability_totals:\n'
+        '            ability_totals[ability] = []\n'
+        '        ability_totals[ability].append(qr["score"])\n'
+        '\n'
+        '    return {\n'
+        '        ability: sum(scores) / len(scores) for ability, scores in ability_totals.items()\n'
+        '    }\n',
+        'def calculate_ability_scores(\n'
+        '    question_results: list[QuestionResult],\n'
+        ') -> dict[str, float]:\n'
+        '    """Calculate average scores by memory ability.\n'
+        '\n'
+        '    Skipped rows (score None — judge state over budget) are excluded\n'
+        '    from the averages, never scored 0; use count_skipped() for their\n'
+        '    count. An ability whose every row skipped is omitted.\n'
+        '    """\n'
+        '    ability_totals: dict[str, list[float]] = {}\n'
+        '    for qr in question_results:\n'
+        '        if qr.get("score") is None:\n'
+        '            continue\n'
+        '        ability = qr["memory_ability"]\n'
+        '        if ability not in ability_totals:\n'
+        '            ability_totals[ability] = []\n'
+        '        ability_totals[ability].append(qr["score"])\n'
+        '\n'
+        '    return {\n'
+        '        ability: sum(scores) / len(scores) for ability, scores in ability_totals.items()\n'
+        '    }\n'
+        '\n'
+        '\n'
+        'def count_skipped(question_results: list[QuestionResult]) -> int:\n'
+        '    """Number of rows terminal-skipped (judge state over budget)."""\n'
+        '    return sum(1 for qr in question_results if qr.get("skipped"))\n',
+    ),
+    (
+        # 文言：總計須載跳過之數，勿使未判隱於總題之中。
+        "beam_common.py",
+        '        "summary_statistics": {\n'
+        '            "total_conversations": total_conversations,\n'
+        '            "total_questions": total_questions,\n'
+        '            "overall_average_score": overall_avg,\n'
+        '            "ability_averages": ability_averages,\n'
+        '        },\n',
+        '        "summary_statistics": {\n'
+        '            "total_conversations": total_conversations,\n'
+        '            "total_questions": total_questions,\n'
+        '            "skipped_questions": sum(\n'
+        '                count_skipped(r["question_results"]) for r in results\n'
+        '            ),\n'
+        '            "overall_average_score": overall_avg,\n'
+        '            "ability_averages": ability_averages,\n'
+        '        },\n',
+    ),
+    (
+        # 文言：全跳之會，其總分為闕（None），勿以零分充未判；
+        # 印總分者亦須容闕。
+        "beam.py",
+        '        # Calculate overall score\n'
+        '        if result["ability_scores"]:\n'
+        '            result["overall_score"] = sum(result["ability_scores"].values()) / len(\n'
+        '                result["ability_scores"]\n'
+        '            )\n'
+        '\n'
+        '        print(f"\\nOverall Score: {result[\'overall_score\']:.3f}")\n',
+        '        # Calculate overall score — None when nothing was judged\n'
+        '        # (every row terminal-skipped), so a fully-skipped\n'
+        '        # conversation is never a 0.0.\n'
+        '        if result["ability_scores"]:\n'
+        '            result["overall_score"] = sum(result["ability_scores"].values()) / len(\n'
+        '                result["ability_scores"]\n'
+        '            )\n'
+        '        else:\n'
+        '            result["overall_score"] = None\n'
+        '\n'
+        '        if result["overall_score"] is None:\n'
+        '            print("\\nOverall Score: skipped (nothing judged)")\n'
+        '        else:\n'
+        '            print(f"\\nOverall Score: {result[\'overall_score\']:.3f}")\n',
+    ),
+    (
+        # 文言：總覽之印，亦須容闕：全跳之會，不入總均。
+        "beam_common.py",
+        '    # Overall average\n'
+        '    overall_scores = [r["overall_score"] for r in results]\n'
+        '    overall_avg = sum(overall_scores) / len(overall_scores) if overall_scores else 0.0\n'
+        '    print(f"\\n{\'Overall Average Score\':30s}: {overall_avg:.3f}")\n',
+        '    # Overall average — fully-skipped conversations (overall_score\n'
+        '    # None) are excluded, never a silent 0.0.\n'
+        '    overall_scores = [r["overall_score"] for r in results\n'
+        '                      if r.get("overall_score") is not None]\n'
+        '    overall_avg = (sum(overall_scores) / len(overall_scores)\n'
+        '                   if overall_scores else None)\n'
+        '    if overall_avg is None:\n'
+        '        print(f"\\n{\'Overall Average Score\':30s}: skipped (nothing judged)")\n'
+        '    else:\n'
+        '        print(f"\\n{\'Overall Average Score\':30s}: {overall_avg:.3f}")\n',
+    ),
+    (
+        # 文言：總均之算，全跳之會不入；無一已判者，總均為闕。
+        "beam_common.py",
+        '    ability_averages = {\n'
+        '        ability: sum(scores) / len(scores) for ability, scores in ability_scores.items()\n'
+        '    }\n'
+        '\n'
+        '    # Overall average\n'
+        '    overall_scores = [r["overall_score"] for r in results]\n'
+        '    overall_avg = sum(overall_scores) / len(overall_scores) if overall_scores else 0.0\n',
+        '    ability_averages = {\n'
+        '        ability: sum(scores) / len(scores) for ability, scores in ability_scores.items()\n'
+        '    }\n'
+        '\n'
+        '    # Overall average — fully-skipped conversations (overall_score\n'
+        '    # None) are excluded, never a silent 0.0; None when nothing\n'
+        '    # was judged at all.\n'
+        '    overall_scores = [r["overall_score"] for r in results\n'
+        '                      if r.get("overall_score") is not None]\n'
+        '    overall_avg = (sum(overall_scores) / len(overall_scores)\n'
+        '                   if overall_scores else None)\n',
+    ),
+    (
+        # 文言：總分之型，容闕；全跳之會，其分為 None。
+        "beam_common.py",
+        '    overall_score: float\n',
+        '    overall_score: float | None\n',
+    ),
 ]
 
 
@@ -559,24 +868,68 @@ PREPARATORY = {
      '            model=os.getenv("LOCOMO_JUDGE_MODEL", "gpt-4o-mini"),'),
 }
 
+def _new_spans(text: str, new: str) -> list[tuple[int, int]]:
+    """Spans of every occurrence of ``new`` in ``text``."""
+    spans = []
+    start = 0
+    while True:
+        i = text.find(new, start)
+        if i < 0:
+            return spans
+        spans.append((i, i + len(new)))
+        start = i + len(new)
+
+
+def _replace_old_outside_new(text: str, old: str, new: str):
+    """Replace the first occurrence of ``old`` lying outside any occurrence
+    of ``new``. Returns (text, replaced).
+
+    Two traps this handles, both live in this table:
+    - an earlier patch's new text may appear inside a LATER patch's
+      old-string (the os.getenv model line inside the judge-block old):
+      the later old must not make the earlier patch look "already
+      patched" while its own old occurrence is still there;
+    - an append-style patch whose new text CONTAINS its old text (the
+      harness configure block): the old survives inside the new after
+      patching, and must not trigger a second, duplicating application.
+    """
+    spans = _new_spans(text, new)
+    pos = 0
+    while True:
+        j = text.find(old, pos)
+        if j < 0:
+            return text, False
+        if any(s <= j and j + len(old) <= e for s, e in spans):
+            pos = j + 1
+            continue
+        return text[:j] + new + text[j + len(old):], True
+
+
 def apply(bench_dir: Path) -> list[str]:
     applied = []
-    for rel, old, new in PATCHES:
+    for idx, (rel, old, new) in enumerate(PATCHES):
         path = bench_dir / rel
         try:
             text = path.read_text()
         except OSError:
             print(f"  SKIP {rel}: file not found")
             continue
-        if new in text:
-            continue  # already patched
+        replaced_text, replaced = _replace_old_outside_new(text, old, new)
+        if replaced:
+            path.write_text(replaced_text)
+            applied.append(rel)
+            continue
         if (rel, new) in PREPARATORY and old not in text:
             continue  # 文言：先導之條，已為後條所併。
         if old not in text:
+            # 文言：後條以此條之新文（全部或一部）為舊文者，此條之新文既為
+            # 後條所併，勿以未見舊文為怪。
+            if any(o in new for j, (_, o, _) in enumerate(PATCHES) if j != idx):
+                continue
             print(f"  SKIP {rel}: target block not found (already patched differently?)")
             continue
-        path.write_text(text.replace(old, new, 1))
-        applied.append(rel)
+        # old present, but only inside already-applied new text: patched.
+        continue
     return applied
 
 
@@ -595,9 +948,13 @@ def main() -> int:
     else:
         print("no changes (already patched or blocks absent)")
     if strict:
+        # 文言：後條以先條之新文（全部或一部）為舊文者，先條之新文既為後條
+        # 所併，勿責其存。
         missing = []
-        for rel, old, new in PATCHES:
+        for idx, (rel, old, new) in enumerate(PATCHES):
             if (rel, new) in PREPARATORY:
+                continue
+            if any(o in new for j, (_, o, _) in enumerate(PATCHES) if j != idx):
                 continue
             try:
                 text = (bench_dir / rel).read_text()

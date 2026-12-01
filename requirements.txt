@@ -1,0 +1,5 @@
+# Bench runtime dependencies (the only third-party package the bench needs).
+# Installed into the repo-local .venv by scripts/ensure_bench_python.sh,
+# which scripts/launch.sh runs before anything else. Pinned to the version
+# verified in the rune-tokenizer venv (tokenizers 0.23.3).
+tokenizers==0.23.3
