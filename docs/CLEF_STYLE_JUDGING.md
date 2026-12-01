@@ -44,10 +44,12 @@ on the conservative chars fallback AND a one-time warning is emitted
 (louder when the env var is set but unloadable) — never silently on
 the wrong tokenizer. The fallback counts ASCII at `ceil(chars/4)` and
 every non-ASCII char as a full token (CJK/emoji run ~1 char/token, so
-plain chars/4 would undercount them up to 4x). NOTE: the `tokenizers`
-package is not in system python — the python running the bench must
-have it installed (the `rune-tokenizer` venv on this box has it) or
-every count falls back with a warning.
+plain chars/4 would undercount them up to 4x). The bench python always
+has the `tokenizers` package: `scripts/launch.sh` sources
+`scripts/ensure_bench_python.sh` first, which uses `$HONCHOBENCH_PYTHON`
+if set, else a repo-local `.venv` bootstrapped from `requirements.txt`
+(`tokenizers==0.23.3`), and fails hard if no python with `tokenizers`
+is available — a real run never silently budgets on the fallback.
 
 `check_budget` runs inside `decisions.ask()` — the single POST path,
 so every judge (including recall) is gated. Over budget raises

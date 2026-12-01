@@ -49,10 +49,13 @@ text) and every non-ASCII char as a full token — CJK and emoji run
 ~1 char/token, so plain chars/4 would undercount them and an
 over-budget state could slip through to the server wall. The fallback
 over-estimates by design (skips early, never late) and reports
-``exact=False``. NOTE: the ``tokenizers`` package is not in system
-python — the python running the bench must have it installed (the
-``rune-tokenizer`` venv on this box has it) or every count falls back
-with a warning.
+``exact=False``. The bench python always has the ``tokenizers`` package:
+``scripts/launch.sh`` sources ``scripts/ensure_bench_python.sh`` first,
+which uses ``$HONCHOBENCH_PYTHON`` if set, else a repo-local ``.venv``
+(bootstrapped from ``requirements.txt``), and fails hard if no python
+with ``tokenizers`` is available — a real run never silently budgets on
+the fallback. Manual runs outside ``launch.sh`` need the package
+installed in their python, or the same ``HONCHOBENCH_PYTHON`` override.
 """
 from __future__ import annotations
 
