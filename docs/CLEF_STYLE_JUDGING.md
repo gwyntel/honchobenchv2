@@ -25,11 +25,29 @@ instructions (decision-models rule: name the state path).
 
 `bench/budget.py`: `estimate_server_tokens` counts the JSON-serialized
 state + question instructions/criteria + the SystemOne template
-overhead (`57 + 79` per question, verified against the clef server's
-own accounting). Counting uses the real clef tokenizer when
-`HONCHOBENCH_CLEF_TOKENIZER_JSON` points at `tokenizer.json`
-(Jundot/clef-flash-oQ4e); otherwise a conservative `ceil(chars/4)`
-fallback flagged `exact=False` — budgets are still enforced on it.
+overhead. Counting uses the REAL tokenizer of the model serving the
+row — one tokenizer per judge model, never a single tokenizer for
+both:
+
+| Judge model | Tokenizer | Server formula |
+|---|---|---|
+| clef-flash (`Jundot/clef-flash-oQ4e`, qwen3_5, 248,044 vocab) | its OWN `tokenizer.json` (`HONCHOBENCH_CLEF_TOKENIZER_JSON`) — NOT the public Qwen3-8B tokenizer, which disagrees by 2.5% on real text | state once + 57 + 79/question |
+| Rune (`Surogate/Rune-26B-A4B`, Gemma 4) | Gemma 4 `tokenizer.json` (`HONCHOBENCH_RUNE_TOKENIZER_JSON`, e.g. from `mlx-community/gemma-4-26B-A4B-it-qat-OptiQ-4bit`) | state once PER question + 48/question, no base |
+
+The two tokenizers disagree on real text (code sample: 150 clef vs 160
+Gemma; emoji: 120 vs 50), and the formulas diverge with question
+count — a Rune row budgeted on the clef tokenizer/formula would be
+wrong by far more than the margin. `decisions.ask()` resolves the
+judge model first, then budgets with that model's profile. If a
+profile's tokenizer file is missing or unloadable, the row is budgeted
+on the conservative chars fallback AND a one-time warning is emitted
+(louder when the env var is set but unloadable) — never silently on
+the wrong tokenizer. The fallback counts ASCII at `ceil(chars/4)` and
+every non-ASCII char as a full token (CJK/emoji run ~1 char/token, so
+plain chars/4 would undercount them up to 4x). NOTE: the `tokenizers`
+package is not in system python — the python running the bench must
+have it installed (the `rune-tokenizer` venv on this box has it) or
+every count falls back with a warning.
 
 `check_budget` runs inside `decisions.ask()` — the single POST path,
 so every judge (including recall) is gated. Over budget raises
@@ -37,14 +55,15 @@ so every judge (including recall) is gated. Over budget raises
 scored 0, and is counted in the report (`bench/reports.py` surfaces
 "judge skips (over budget, terminal — not scored 0)").
 
-**Budget cap (open question — see below).** Default
-`HONCHOBENCH_JUDGE_MAX_INPUT_TOKENS = 16128` (16,384 server wall
-minus a 256-token margin). Clef's router caps the STATE at 14,248
-real tokens; the bench cap counts the question envelope too, so for a
-1-question bench judge it is looser than clef's. The binding
-constraint is the same 16,384 wall and the skip makes either cap
-honest — but if the stricter 14,248 state cap is wanted, it is a
-one-line constant change (`CLEF_STATE_TOKEN_CAP` in `bench/budget.py`).
+**Budget cap — resolved.** Default
+`HONCHOBENCH_JUDGE_MAX_INPUT_TOKENS = 14248` (the clef router's
+14,248 state cap, now the enforced default in `check_budget` —
+`CLEF_STATE_TOKEN_CAP` used to be dead code while the cap was 16,128;
+PR #2 review item #4). For clef, 14,248 + the 14-question envelope
+(~2,008) lands just under the 16,384 wall; for Rune the same number
+is stricter than the wall needs (Rune's server has no 16k wall — its
+usage grows with the question count) but safe. Override with the env
+var.
 
 **Skip propagation.** Recall is fully wired: a fact whose every
 candidate pair skipped gets verdict `"skipped"`, `score: None`,
@@ -52,7 +71,12 @@ excluded from the recall denominator, counted as `n_skipped` /
 `skipped_facts` in the rollup and `render_md`. Beam is fully wired
 via `scripts/patch_honcho.py` (skip-marked verdicts, `SKIP` in the
 status print, `calculate_ability_scores` excludes `score is None`
-rows, `generate_json_summary` gains `skipped_questions`).
+rows, `generate_json_summary` gains `skipped_questions`, and a
+fully-skipped conversation's `overall_score` is `None` — never 0.0 —
+excluded from the headline `overall_average_score`, which is `None`
+when nothing was judged at all). Recall source resolution paginates
+Honcho's `messages/list` (50/page by default, max 100) and reports
+resolved/unresolved counts instead of all-or-nothing.
 Longmem/locomo verdicts are skip-marked in the runner JSONs and
 counted by `bench.reports`, but their in-runner headline-rate
 aggregation does not yet exclude skips — follow-up slice.
@@ -61,12 +85,26 @@ aggregation does not yet exclude skips — follow-up slice.
 
 `scripts/bench_key.py` issues a per-run Plexus key via
 `PUT /v0/management/keys/<name>` with `allowedModels` (bench aliases
-+ decision model + `nomic-ai/nomic-embed-text-v1.5`, sorted, deduped)
-and `expiresAt` (TTL default 24h, `HONCHOBENCH_KEY_TTL_HOURS`),
-header `x-admin-key`. The admin key comes from env
++ decision model + `nomic-ai/nomic-embed-text-v1.5`, sorted, deduped),
+`allowRawPassthrough: false` (set explicitly — verified live
+2026-12-01 on the existing `clef-flash` key record, which carries
+`false`, so the scoping cannot be bypassed via raw passthrough), and
+`expiresAt` (TTL default 24h, `HONCHOBENCH_KEY_TTL_HOURS`),
+header `x-admin-key`. Key names are validated against
+`^[A-Za-z0-9._-]+$` (the name lands in a URL path) and `--ttl-hours`
+must be > 0. The management API lives at the gateway ROOT — its base
+comes from `HONCHOBENCH_MANAGEMENT_URL` (default the gateway root);
+if only the `/v1` decisions base is set, a trailing `/v1` is stripped,
+so issue AND revoke hit `…/v0/management/keys/<name>` (a `/v1` base
+used to send revokes to `…/v1/v0/…`, 404, silently swallowed — review
+item #1). The admin key comes from env
 `PLEXUS_ADMIN_KEY` only — never a file, never logged, never in the
-repo. `scripts/launch.sh` issues the key at run start, exports it as
-`PLEXUS_API_KEY`, and traps revoke on EXIT/INT/TERM. Without
+repo. `scripts/launch.sh` issues the key at run start (name
+`honchobench-<ts>-<pid>-<random>`, unique per launch), exports it as
+`PLEXUS_API_KEY`, and traps revoke on EXIT/INT/TERM — the trap kills
+the bench process group FIRST (so a Ctrl-C run does not 401 its way
+through on a dead key) and no longer discards revoke stderr, so a
+failed revoke is visible instead of a silent leak. Without
 `PLEXUS_ADMIN_KEY` it falls back to the static `.bench_plexus_key`
 with a warning (unscoped). The secret is printed to stdout by
 `bench_key.py issue` only so the launcher can capture it; `--dry-run`
@@ -90,6 +128,32 @@ stubbed in tests.
 - **Skip handling:** recall tests cover all-pairs-skipped ("skipped",
   excluded from denominator), mixed skip + judged pair, rollup
   `n_skipped`, and the "Skipped facts" render.
+- **Per-model tokenizers** (`tests/test_budget.py`): a clef row counts
+  with the Qwen3.5 file and a Rune row with the Gemma 4 file (fake
+  `tokenizers` module proves selection picks the right file per
+  model); the Rune estimate multiplies the state per question while
+  clef counts it once; real-file tests (skipped unless both genuine
+  `tokenizer.json` files and the `tokenizers` package are present)
+  assert the two tokenizers disagree on real text (code sample 150
+  clef vs 160 Gemma; emoji 120 vs 50). The chars fallback counts
+  non-ASCII at 1 char/token and warns once (louder when the env var
+  is set but unloadable).
+- **Scoped keys** (`tests/test_bench_key.py`): name validation,
+  non-positive TTL rejection, the `/v1` management-base strip for
+  both issue and revoke, the dedicated management URL winning, and
+  `allowRawPassthrough: false` in the issue payload. The monkeypatched
+  `_urlopen` seam is restored in `tearDown`.
+- **Patcher** (`tests/test_patch_honcho.py`): applies all patch blocks
+  to a fixture tree built from the PATCHES table and runs `--strict`
+  (idempotent), and — when the pinned tree is present — asserts every
+  old-string still matches `plastic-labs/honcho@2addbf62` and that
+  `--strict` passes on a fresh copy with all patched files compiling.
+- **Recall source resolution** (`tests/test_run_recall.py`): paginated
+  `messages/list` (two offset pages), unresolved-count reporting, the
+  plain-list shape, and list-request failure.
+- **Reports** (`tests/test_reports.py`): `count_skipped_verdicts`
+  pinned against a real beam JSON shape — one skipped row counts
+  exactly once.
 
 ## Deliberately left out
 
@@ -108,9 +172,6 @@ stubbed in tests.
 
 ## Open questions for Gwyneth
 
-1. **14,248 vs 16,128** — the budget cap. Stricter state-token cap
-   (clef's router number) or the looser server-input cap (this
-   branch's default)? One-line change either way.
-2. **Trace collection** — should bench runs be flagged/collected as
+1. **Trace collection** — should bench runs be flagged/collected as
    Plexus traces so the clef pipeline can judge bench rows the same
    way it judges production traces? Gateway-side, needs her call.

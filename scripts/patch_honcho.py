@@ -559,11 +559,13 @@ PATCHES = [
     #   * every judge converts an over-budget state (JudgeSkipped) into  #
     #     a skip-marked verdict dict instead of failing the run;         #
     #   * beam.py / beam_common.py exclude skipped rows from ability     #
-    #     averages and count them in the JSON summary. longmem/locomo    #
-    #     headline rates do NOT yet exclude skips — their skip-marked    #
-    #     verdicts land in the runner JSONs and bench.reports counts     #
-    #     them; wiring their aggregation is the follow-up slice (see     #
-    #     docs/CLEF_STYLE_JUDGING.md).                                   #
+    #     averages and count them in the JSON summary; a fully-skipped    #
+    #     conversation's overall_score is None (never 0.0) and the        #
+    #     headline overall_average_score excludes it (None when nothing  #
+    #     was judged at all). longmem/locomo headline rates do NOT yet   #
+    #     exclude skips — their skip-marked verdicts land in the runner  #
+    #     JSONs and bench.reports counts them; wiring their aggregation  #
+    #     is the follow-up slice (see docs/CLEF_STYLE_JUDGING.md).       #
     # ------------------------------------------------------------------ #
     (
         # 文言：越預算者記跳過，勿以未判充未中。
@@ -782,6 +784,78 @@ PATCHES = [
         '            "ability_averages": ability_averages,\n'
         '        },\n',
     ),
+    (
+        # 文言：全跳之會，其總分為闕（None），勿以零分充未判；
+        # 印總分者亦須容闕。
+        "beam.py",
+        '        # Calculate overall score\n'
+        '        if result["ability_scores"]:\n'
+        '            result["overall_score"] = sum(result["ability_scores"].values()) / len(\n'
+        '                result["ability_scores"]\n'
+        '            )\n'
+        '\n'
+        '        print(f"\\nOverall Score: {result[\'overall_score\']:.3f}")\n',
+        '        # Calculate overall score — None when nothing was judged\n'
+        '        # (every row terminal-skipped), so a fully-skipped\n'
+        '        # conversation is never a 0.0.\n'
+        '        if result["ability_scores"]:\n'
+        '            result["overall_score"] = sum(result["ability_scores"].values()) / len(\n'
+        '                result["ability_scores"]\n'
+        '            )\n'
+        '        else:\n'
+        '            result["overall_score"] = None\n'
+        '\n'
+        '        if result["overall_score"] is None:\n'
+        '            print("\\nOverall Score: skipped (nothing judged)")\n'
+        '        else:\n'
+        '            print(f"\\nOverall Score: {result[\'overall_score\']:.3f}")\n',
+    ),
+    (
+        # 文言：總覽之印，亦須容闕：全跳之會，不入總均。
+        "beam_common.py",
+        '    # Overall average\n'
+        '    overall_scores = [r["overall_score"] for r in results]\n'
+        '    overall_avg = sum(overall_scores) / len(overall_scores) if overall_scores else 0.0\n'
+        '    print(f"\\n{\'Overall Average Score\':30s}: {overall_avg:.3f}")\n',
+        '    # Overall average — fully-skipped conversations (overall_score\n'
+        '    # None) are excluded, never a silent 0.0.\n'
+        '    overall_scores = [r["overall_score"] for r in results\n'
+        '                      if r.get("overall_score") is not None]\n'
+        '    overall_avg = (sum(overall_scores) / len(overall_scores)\n'
+        '                   if overall_scores else None)\n'
+        '    if overall_avg is None:\n'
+        '        print(f"\\n{\'Overall Average Score\':30s}: skipped (nothing judged)")\n'
+        '    else:\n'
+        '        print(f"\\n{\'Overall Average Score\':30s}: {overall_avg:.3f}")\n',
+    ),
+    (
+        # 文言：總均之算，全跳之會不入；無一已判者，總均為闕。
+        "beam_common.py",
+        '    ability_averages = {\n'
+        '        ability: sum(scores) / len(scores) for ability, scores in ability_scores.items()\n'
+        '    }\n'
+        '\n'
+        '    # Overall average\n'
+        '    overall_scores = [r["overall_score"] for r in results]\n'
+        '    overall_avg = sum(overall_scores) / len(overall_scores) if overall_scores else 0.0\n',
+        '    ability_averages = {\n'
+        '        ability: sum(scores) / len(scores) for ability, scores in ability_scores.items()\n'
+        '    }\n'
+        '\n'
+        '    # Overall average — fully-skipped conversations (overall_score\n'
+        '    # None) are excluded, never a silent 0.0; None when nothing\n'
+        '    # was judged at all.\n'
+        '    overall_scores = [r["overall_score"] for r in results\n'
+        '                      if r.get("overall_score") is not None]\n'
+        '    overall_avg = (sum(overall_scores) / len(overall_scores)\n'
+        '                   if overall_scores else None)\n',
+    ),
+    (
+        # 文言：總分之型，容闕；全跳之會，其分為 None。
+        "beam_common.py",
+        '    overall_score: float\n',
+        '    overall_score: float | None\n',
+    ),
 ]
 
 
@@ -794,6 +868,43 @@ PREPARATORY = {
      '            model=os.getenv("LOCOMO_JUDGE_MODEL", "gpt-4o-mini"),'),
 }
 
+def _new_spans(text: str, new: str) -> list[tuple[int, int]]:
+    """Spans of every occurrence of ``new`` in ``text``."""
+    spans = []
+    start = 0
+    while True:
+        i = text.find(new, start)
+        if i < 0:
+            return spans
+        spans.append((i, i + len(new)))
+        start = i + len(new)
+
+
+def _replace_old_outside_new(text: str, old: str, new: str):
+    """Replace the first occurrence of ``old`` lying outside any occurrence
+    of ``new``. Returns (text, replaced).
+
+    Two traps this handles, both live in this table:
+    - an earlier patch's new text may appear inside a LATER patch's
+      old-string (the os.getenv model line inside the judge-block old):
+      the later old must not make the earlier patch look "already
+      patched" while its own old occurrence is still there;
+    - an append-style patch whose new text CONTAINS its old text (the
+      harness configure block): the old survives inside the new after
+      patching, and must not trigger a second, duplicating application.
+    """
+    spans = _new_spans(text, new)
+    pos = 0
+    while True:
+        j = text.find(old, pos)
+        if j < 0:
+            return text, False
+        if any(s <= j and j + len(old) <= e for s, e in spans):
+            pos = j + 1
+            continue
+        return text[:j] + new + text[j + len(old):], True
+
+
 def apply(bench_dir: Path) -> list[str]:
     applied = []
     for idx, (rel, old, new) in enumerate(PATCHES):
@@ -803,8 +914,11 @@ def apply(bench_dir: Path) -> list[str]:
         except OSError:
             print(f"  SKIP {rel}: file not found")
             continue
-        if new in text:
-            continue  # already patched
+        replaced_text, replaced = _replace_old_outside_new(text, old, new)
+        if replaced:
+            path.write_text(replaced_text)
+            applied.append(rel)
+            continue
         if (rel, new) in PREPARATORY and old not in text:
             continue  # 文言：先導之條，已為後條所併。
         if old not in text:
@@ -814,8 +928,8 @@ def apply(bench_dir: Path) -> list[str]:
                 continue
             print(f"  SKIP {rel}: target block not found (already patched differently?)")
             continue
-        path.write_text(text.replace(old, new, 1))
-        applied.append(rel)
+        # old present, but only inside already-applied new text: patched.
+        continue
     return applied
 
 

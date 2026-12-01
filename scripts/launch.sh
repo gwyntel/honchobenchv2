@@ -8,14 +8,26 @@ LOG="${1:-bench-run.log}"                     # 文言：日誌可指名，launc
 # 輪終即廢；管鑰不在者，退回靜態 .bench_plexus_key（不限域），並明言之。
 # 管鑰與限鑰皆不落文件、不入日誌。
 if [ -n "${PLEXUS_ADMIN_KEY:-}" ]; then
-  KEY_NAME="honchobench-$(date +%Y%m%d-%H%M%S)"
+  # 文言：管鑰之基，自成其變；決策之基帶 /v1，勿使廢鑰誤投其途。
+  export HONCHOBENCH_MANAGEMENT_URL="${HONCHOBENCH_MANAGEMENT_URL:-https://plexus.nebulosa-bass.ts.net}"
+  # 文言：名須唯一。秒級之名，兩啟同秒則相奪（後發者覆先發者之鑰，
+  # 先發者之廢鑰又殺後發者之鑰）；故綴進程號與隨數。
+  KEY_NAME="honchobench-$(date +%Y%m%d-%H%M%S)-$$-$RANDOM"
   DECISION_MODEL="${HONCHOBENCH_DECISION_MODEL:-cloudflare/clef-flash}"
   ALIASES="${HONCHOBENCH_ALIASES:-honcho-bench-A,honcho-bench-B,honcho-bench-C}"
   MODELS="$ALIASES,$DECISION_MODEL,nomic-ai/nomic-embed-text-v1.5"
   KEY="$(python3 scripts/bench_key.py issue --name "$KEY_NAME" --models "$MODELS" --ttl-hours "${HONCHOBENCH_KEY_TTL_HOURS:-24}")" \
     || { echo "ERROR: per-run key issuance failed" >&2; exit 1; }
   [ -n "$KEY" ] || { echo "ERROR: per-run key issuance returned empty" >&2; exit 1; }
-  trap 'python3 scripts/bench_key.py revoke --name "$KEY_NAME" >/dev/null 2>&1' EXIT INT TERM
+  # 文言：出則先止判事之程組（免其持死鑰而四百零一竟輪），後廢其鑰；
+  # 廢鑰之錯，勿掩之——靜默之廢鑰失敗，即鑰之洩也。
+  cleanup() {
+    if [ -n "${BENCH:-}" ] && kill -0 "$BENCH" 2>/dev/null; then
+      kill -TERM -"$BENCH" 2>/dev/null; sleep 5; kill -KILL -"$BENCH" 2>/dev/null || true
+    fi
+    python3 scripts/bench_key.py revoke --name "$KEY_NAME"
+  }
+  trap cleanup EXIT INT TERM
   echo "per-run scoped key $KEY_NAME issued (aliases + judge + embeddings, TTL ${HONCHOBENCH_KEY_TTL_HOURS:-24}h)"
 else
   echo "WARNING: PLEXUS_ADMIN_KEY unset — falling back to static .bench_plexus_key (unscoped key)" >&2

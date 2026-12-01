@@ -21,9 +21,11 @@ class FakeResponse:
 class TestIssue(unittest.TestCase):
     def setUp(self):
         os.environ["PLEXUS_ADMIN_KEY"] = "admin-test"
+        self._orig_urlopen = bk._urlopen
 
     def tearDown(self):
         os.environ.pop("PLEXUS_ADMIN_KEY", None)
+        bk._urlopen = self._orig_urlopen  # restore the monkeypatched seam
 
     def test_issue_puts_scoped_key_and_returns_secret(self):
         calls = {}
@@ -88,6 +90,115 @@ class TestIssue(unittest.TestCase):
         bk._urlopen = boom
         with self.assertRaises(bk.BenchKeyError):
             bk.issue_scoped_key("k", ["m"], base_url="https://g")
+
+
+class TestValidation(unittest.TestCase):
+    def setUp(self):
+        os.environ["PLEXUS_ADMIN_KEY"] = "admin-test"
+        self._orig_urlopen = bk._urlopen
+        bk._urlopen = lambda req, timeout: FakeResponse({})
+
+    def tearDown(self):
+        os.environ.pop("PLEXUS_ADMIN_KEY", None)
+        bk._urlopen = self._orig_urlopen
+
+    def test_path_traversal_name_rejected(self):
+        with self.assertRaises(bk.BenchKeyError):
+            bk.issue_scoped_key("../../keys/other", ["m"], base_url="https://g")
+        with self.assertRaises(bk.BenchKeyError):
+            bk.revoke_key("../../keys/other", base_url="https://g")
+
+    def test_name_with_space_or_slash_rejected(self):
+        for bad in ("has space", "has/slash", "", "a?b=c"):
+            with self.assertRaises(bk.BenchKeyError, msg=bad):
+                bk.issue_scoped_key(bad, ["m"], base_url="https://g")
+
+    def test_dotted_dashed_names_ok(self):
+        bk.issue_scoped_key("honchobench-20261130-120000-123-456",
+                            ["m"], base_url="https://g")
+
+    def test_nonpositive_ttl_rejected(self):
+        with self.assertRaises(bk.BenchKeyError):
+            bk.issue_scoped_key("k", ["m"], ttl_hours=0, base_url="https://g")
+        with self.assertRaises(bk.BenchKeyError):
+            bk.issue_scoped_key("k", ["m"], ttl_hours=-5, base_url="https://g")
+
+
+class TestManagementBaseUrl(unittest.TestCase):
+    """Review item #1: the management base is the gateway root, never /v1."""
+
+    def setUp(self):
+        os.environ["PLEXUS_ADMIN_KEY"] = "admin-test"
+        self._orig_urlopen = bk._urlopen
+
+    def tearDown(self):
+        os.environ.pop("PLEXUS_ADMIN_KEY", None)
+        bk._urlopen = self._orig_urlopen
+        os.environ.pop("HONCHOBENCH_BASE_URL", None)
+        os.environ.pop("HONCHOBENCH_MANAGEMENT_URL", None)
+
+    def _capture(self):
+        calls = {}
+
+        def fake_urlopen(req, timeout):
+            calls["url"] = req.full_url
+            calls["method"] = req.get_method()
+            return FakeResponse({})
+
+        bk._urlopen = fake_urlopen
+        return calls
+
+    def test_v1_decisions_base_is_stripped_for_revoke(self):
+        # launch.sh exports HONCHOBENCH_BASE_URL=.../v1; revoke must still
+        # DELETE .../v0/management/keys/<name>, not .../v1/v0/...
+        os.environ["HONCHOBENCH_BASE_URL"] = "https://plexus.nebulosa-bass.ts.net/v1"
+        calls = self._capture()
+        bk.revoke_key("k")
+        self.assertEqual(calls["url"],
+                         "https://plexus.nebulosa-bass.ts.net/v0/management/keys/k")
+
+    def test_v1_decisions_base_is_stripped_for_issue(self):
+        os.environ["HONCHOBENCH_BASE_URL"] = "https://plexus.nebulosa-bass.ts.net/v1"
+        calls = self._capture()
+        bk.issue_scoped_key("k", ["m"], secret="s")
+        self.assertEqual(calls["url"],
+                         "https://plexus.nebulosa-bass.ts.net/v0/management/keys/k")
+
+    def test_dedicated_management_url_wins(self):
+        os.environ["HONCHOBENCH_BASE_URL"] = "https://plexus.nebulosa-bass.ts.net/v1"
+        os.environ["HONCHOBENCH_MANAGEMENT_URL"] = "https://mgmt.example.test"
+        calls = self._capture()
+        bk.revoke_key("k")
+        self.assertEqual(calls["url"],
+                         "https://mgmt.example.test/v0/management/keys/k")
+
+    def test_issue_sets_allow_raw_passthrough_false(self):
+        calls = {}
+
+        def fake_urlopen(req, timeout):
+            calls["body"] = json.loads(req.data)
+            return FakeResponse({})
+
+        bk._urlopen = fake_urlopen
+        bk.issue_scoped_key("k", ["m"], base_url="https://g", secret="s")
+        self.assertIs(calls["body"]["allowRawPassthrough"], False)
+
+
+class TestRequestErrors(unittest.TestCase):
+    def setUp(self):
+        self._orig_urlopen = bk._urlopen
+
+    def tearDown(self):
+        bk._urlopen = self._orig_urlopen
+
+    def test_non_json_200_raises_bench_key_error(self):
+        class RawResponse:
+            def read(self):
+                return b"<html>not json</html>"
+
+        bk._urlopen = lambda req, timeout: RawResponse()
+        with self.assertRaises(bk.BenchKeyError):
+            bk._request("GET", "/v0/management/keys/k", "admin", None, "https://g")
 
 
 if __name__ == "__main__":

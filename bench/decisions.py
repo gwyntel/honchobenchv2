@@ -90,12 +90,14 @@ def ask(state: dict, questions: dict[str, dict], model: str | None = None,
     their criteria length. Retries transport errors only — never empties.
     The state is budget-checked first (bench.budget): over-budget states
     raise JudgeSkipped and are never POSTed, so the backend can never
-    silently truncate a judge state.
+    silently truncate a judge state. The model is resolved BEFORE the
+    budget check so the estimate uses the tokenizer + server formula of
+    the model actually serving the row (clef vs Rune).
     """
-    check_budget(state, questions, judge, counter=counter)
     model = model or os.environ.get("HONCHOBENCH_DECISION_MODEL", DEFAULT_MODEL)
     base_url = (base_url or os.environ.get("HONCHOBENCH_BASE_URL", DEFAULT_BASE_URL)).rstrip("/")
     key = key or os.environ.get("PLEXUS_API_KEY", "")
+    check_budget(state, questions, judge, counter=counter, model=model)
     body = json.dumps({"model": model, "state": state, "questions": questions}).encode()
     payload: Any = None
     last: Exception | None = None
