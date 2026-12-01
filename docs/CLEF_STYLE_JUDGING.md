@@ -91,7 +91,8 @@ aggregation does not yet exclude skips — follow-up slice.
 `allowRawPassthrough: false` (set explicitly — verified live
 2026-12-01 on the existing `clef-flash` key record, which carries
 `false`, so the scoping cannot be bypassed via raw passthrough), and
-`expiresAt` (TTL default 24h, `HONCHOBENCH_KEY_TTL_HOURS`),
+`expiresInMinutes` (TTL default 24h, `HONCHOBENCH_KEY_TTL_HOURS` — a
+relative expiry; the live route rejects an absolute `expiresAt`),
 header `x-admin-key`. Key names are validated against
 `^[A-Za-z0-9._-]+$` (the name lands in a URL path) and `--ttl-hours`
 must be > 0. The management API lives at the gateway ROOT — its base

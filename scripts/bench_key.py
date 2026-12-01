@@ -8,16 +8,22 @@ This module is the bench's copy of that shape:
 
     PLEXUS_ADMIN_KEY (env, never a file, never logged)
         -> PUT /v0/management/keys/honchobench-<ts> {secret, allowedModels,
-                                                     expiresAt, comment}
+                                                     expiresInMinutes, comment}
         -> the issued secret becomes PLEXUS_API_KEY for the run
         -> DELETE the key when the run ends
 
 The management API shape was verified read-only against the gateway
 (``PUT /v0/management/keys/<name>`` upserts; key objects carry
 ``allowedModels`` / ``allowedProviders`` / ``allowRawPassthrough`` /
-``quotas`` / ``expiresAt`` / ``disabledAt``). No live key is issued by
-the tests — the HTTP layer is an injectable seam and ``--dry-run``
-prints the request with the secret redacted.
+``quotas`` / ``expiresAt`` / ``disabledAt``) — but the WRITE shape was
+wrong until Dec 1, when the D–G run failed to start: the live route
+rejects an absolute ``expiresAt`` (400 "Expiry timestamps are managed
+by Plexus") and only takes relative ``expiresInMinutes``, and a bare
+DELETE with ``Content-Type: application/json`` and no body 400s ("Body
+cannot be empty..."). Both are fixed here and verified live
+(issue -> GET -> DELETE -> 404 on a throwaway key). No live key is
+issued by the tests — the HTTP layer is an injectable seam and
+``--dry-run`` prints the request with the secret redacted.
 
 The management API lives at the gateway ROOT (``https://host/v0/...``),
 NOT under the ``/v1`` decisions base that ``launch.sh`` exports as
@@ -57,7 +63,6 @@ import secrets
 import sys
 import urllib.error
 import urllib.request
-from datetime import datetime, timedelta, timezone
 
 DEFAULT_BASE_URL = "https://plexus.nebulosa-bass.ts.net"
 MANAGEMENT_PREFIX = "/v0/management/keys"
@@ -115,10 +120,16 @@ def _admin_key() -> str:
 def _request(method: str, path: str, admin_key: str, body: dict | None,
              base_url: str) -> dict:
     data = json.dumps(body).encode() if body is not None else None
+    # Content-Type only when there IS a body: a bare DELETE with
+    # Content-Type: application/json and no body 400s ("Body cannot be
+    # empty when content-type is set to 'application/json'"), which is
+    # how every revoke silently failed before Dec 1.
+    headers = {"x-admin-key": admin_key}
+    if body is not None:
+        headers["Content-Type"] = "application/json"
     req = urllib.request.Request(
         base_url.rstrip("/") + path, data=data, method=method,
-        headers={"Content-Type": "application/json",
-                 "x-admin-key": admin_key})
+        headers=headers)
     try:
         resp = _urlopen(req, timeout=30)
         try:
@@ -160,10 +171,17 @@ def issue_scoped_key(name: str, allowed_models: list[str], ttl_hours: float = 24
     if not models:
         raise BenchKeyError("no allowedModels — refusing to issue an unrestricted key")
     secret = secret or secrets.token_urlsafe(32)
-    expires_at = (datetime.now(timezone.utc)
-                  + timedelta(hours=ttl_hours)).isoformat().replace("+00:00", "Z")
+    expires_minutes = int(ttl_hours * 60)
+    if expires_minutes < 1:
+        raise BenchKeyError(
+            f"ttl-hours {ttl_hours} is under a minute — refusing to issue "
+            "a key that is already expired")
     body = {"secret": secret, "allowedModels": models,
-            "expiresAt": expires_at,
+            # Relative expiry: the live route rejects an absolute
+            # ``expiresAt`` (400 "Expiry timestamps are managed by
+            # Plexus", Dec 1) — it only takes ``expiresInMinutes``.
+            # Key objects read back carry a server-managed ``expiresAt``.
+            "expiresInMinutes": expires_minutes,
             # 文言：直通之門，閉之；限域之鑰，不可繞之。
             # Verified live on the clef-flash key record (2026-12-01):
             # allowRawPassthrough=false. Set explicitly so the

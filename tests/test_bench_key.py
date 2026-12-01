@@ -49,7 +49,38 @@ class TestIssue(unittest.TestCase):
         # deduped + sorted, no unrestricted key
         self.assertEqual(calls["body"]["allowedModels"],
                          ["b-alias", "cloudflare/clef-flash"])
-        self.assertIn("expiresAt", calls["body"])
+        # Relative expiry: the live route rejects absolute expiresAt
+        # (400 "Expiry timestamps are managed by Plexus", Dec 1).
+        self.assertEqual(calls["body"]["expiresInMinutes"], 24 * 60)
+        self.assertNotIn("expiresAt", calls["body"])
+
+    def test_sub_hour_ttl_rounds_to_minutes(self):
+        calls = {}
+
+        def fake_urlopen(req, timeout):
+            calls["body"] = json.loads(req.data)
+            return FakeResponse({})
+
+        bk._urlopen = fake_urlopen
+        bk.issue_scoped_key("k", ["m"], ttl_hours=0.5,
+                            base_url="https://g", secret="s")
+        self.assertEqual(calls["body"]["expiresInMinutes"], 30)
+
+    def test_sub_minute_ttl_rejected(self):
+        with self.assertRaises(bk.BenchKeyError):
+            bk.issue_scoped_key("k", ["m"], ttl_hours=0.001,
+                                base_url="https://g")
+
+    def test_issue_sets_content_type_json(self):
+        calls = {}
+
+        def fake_urlopen(req, timeout):
+            calls["content_type"] = req.headers.get("Content-type")
+            return FakeResponse({})
+
+        bk._urlopen = fake_urlopen
+        bk.issue_scoped_key("k", ["m"], base_url="https://g", secret="s")
+        self.assertEqual(calls["content_type"], "application/json")
 
     def test_server_returned_secret_wins(self):
         bk._urlopen = lambda req, timeout: FakeResponse({"secret": "sk-server"})
@@ -74,12 +105,19 @@ class TestIssue(unittest.TestCase):
         def fake_urlopen(req, timeout):
             calls["method"] = req.get_method()
             calls["url"] = req.full_url
+            calls["content_type"] = req.headers.get("Content-type")
+            calls["data"] = req.data
             return FakeResponse({})
 
         bk._urlopen = fake_urlopen
         bk.revoke_key("k", base_url="https://g")
         self.assertEqual(calls["method"], "DELETE")
         self.assertEqual(calls["url"], "https://g/v0/management/keys/k")
+        # A bare DELETE with Content-Type: application/json and no body
+        # 400s ("Body cannot be empty...") — revoke must send no
+        # Content-Type at all (Dec 1).
+        self.assertIsNone(calls["content_type"])
+        self.assertIsNone(calls["data"])
 
     def test_missing_admin_key_raises_without_a_call(self):
         del os.environ["PLEXUS_ADMIN_KEY"]
