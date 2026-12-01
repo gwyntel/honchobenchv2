@@ -13,6 +13,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from bench.budget import JudgeSkipped  # noqa: E402
 from bench.scoring import recall  # noqa: E402
 
 LABELS = Path(__file__).resolve().parents[1] / "data" / "dataset" / "labels.json"
@@ -78,6 +79,29 @@ class TestNormalize(unittest.TestCase):
             ["source_message_ids"], ["m1"])
 
 
+class TestSourceText(unittest.TestCase):
+    """Clef-style grounding: overclaims judges source message TEXT, not ids."""
+
+    def test_source_messages_kept(self):
+        norm = recall.normalize_conclusions(
+            [{"content": "a",
+              "source_messages": [{"id": "m1", "text": "the cat sat"}]}])
+        self.assertEqual(norm[0]["source_messages"],
+                         [{"id": "m1", "text": "the cat sat"}])
+
+    def test_judge_fact_state_carries_source_text(self):
+        captured = {}
+        def capturing_judge(state, questions):
+            captured.update(state)
+            return {"covers_fact": {"score": 2.0},
+                    "overclaims": {"probability": 0.0}}
+        concl = {"content": "x",
+                 "source_messages": [{"id": "m1", "text": "the cat sat"}]}
+        recall.judge_fact("f", concl, capturing_judge)
+        self.assertEqual(captured["source_messages"],
+                         [{"id": "m1", "text": "the cat sat"}])
+
+
 class TestScoring(unittest.TestCase):
     def setUp(self):
         self.facts = [
@@ -140,6 +164,61 @@ class TestScoring(unittest.TestCase):
     def test_prefilter_none_keeps_all(self):
         pairs = recall.prefilter_pairs(self.facts, self.conclusions, None)
         self.assertEqual(pairs[0], [0, 1, 2])
+
+
+class TestSkippedPairs(unittest.TestCase):
+    """Over-budget pairs terminal-skip: never scored 0, never in the denominator."""
+
+    def _skipping_judge(self, skip_contents):
+        def judge(state, questions):
+            if state["conclusion"]["content"] in skip_contents:
+                raise JudgeSkipped("recall", 20000, 16128)
+            return stub_judge(state, questions)
+        return judge
+
+    def test_all_pairs_skipped_is_skipped_not_missing(self):
+        facts = ["Mark Taylor is EnronOnline counsel."]
+        conclusions = [{"id": "c1", "content": facts[0],
+                        "source_message_ids": ["m1"]}]
+        res = recall.score_conversation(
+            "t", facts, conclusions,
+            self._skipping_judge({facts[0]}))
+        self.assertEqual(res["facts"][0]["verdict"], "skipped")
+        self.assertEqual(res["n_facts"], 0)  # excluded from denominator
+        self.assertEqual(res["n_skipped"], 1)
+        self.assertEqual(res["recall"], 0.0)  # 0/0, not a fail
+        self.assertEqual(res["skipped_facts"], facts)
+
+    def test_mixed_skip_still_judges_the_other_pair(self):
+        facts = ["Mark Taylor is EnronOnline counsel."]
+        conclusions = [
+            {"id": "c1", "content": facts[0], "source_message_ids": ["m1"]},
+            {"id": "c2", "content": "unrelated", "source_message_ids": []},
+        ]
+        res = recall.score_conversation(
+            "t", facts, conclusions,
+            self._skipping_judge({facts[0]}))
+        # the skipped pair cannot win; the judged pair scores 0 -> missing.
+        # n_skipped counts skipped FACTS, and this fact was judged via the
+        # other pair, so it is 0 even though one pair skipped.
+        self.assertEqual(res["facts"][0]["verdict"], "missing")
+        self.assertEqual(res["n_skipped"], 0)
+
+    def test_rollup_counts_skips_and_renders_them(self):
+        # one convo fully skipped, one judged: the rollup sums both.
+        facts = ["Mark Taylor is EnronOnline counsel."]
+        conclusions = [{"id": "c1", "content": facts[0],
+                        "source_message_ids": ["m1"]}]
+        skipped = recall.score_conversation(
+            "t1", facts, conclusions,
+            self._skipping_judge({facts[0]}))
+        judged = recall.score_conversation(
+            "t2", facts, conclusions, stub_judge)
+        rollup = recall.score_alias([skipped, judged])
+        self.assertEqual(rollup["n_skipped"], 1)
+        self.assertEqual(rollup["n_facts"], 1)
+        md = recall.render_md(rollup)
+        self.assertIn("Skipped facts", md)
 
 
 class TestRealLabels(unittest.TestCase):

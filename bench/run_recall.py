@@ -82,6 +82,55 @@ def ingest_and_collect(base, convo, ws):
     return concl
 
 
+def resolve_source_text(base, ws, convo, concl):
+    """Attach cited source message TEXT to each conclusion (clef-style grounding).
+
+    The ``overclaims`` question asks about the fact AND the conclusion's
+    cited source messages, so the judge must see the message text, not
+    bare ids. Honcho's message list lives at POST
+    ``/workspaces/{ws}/sessions/{cid}/messages/list`` (SDK route
+    ``messages_list``). Resolution is best-effort: any failure leaves the
+    conclusions untouched and returns False, so the report can flag the
+    grounding gap instead of judging ungrounded. Attaches to the ORIGINAL
+    conclusion dicts — ``score_conversation`` normalizes from these, and
+    ``normalize_conclusions`` now preserves ``source_messages``.
+    """
+    try:
+        raw = req(base, "POST",
+                  f"/workspaces/{ws}/sessions/{convo['conversation_id']}/messages/list",
+                  {"filters": {}})
+    except Exception:
+        return False
+    if isinstance(raw, dict):
+        raw = raw.get("messages") or raw.get("items") or []
+    if not isinstance(raw, list):
+        return False
+    by_id = {}
+    for m in raw:
+        if not isinstance(m, dict):
+            continue
+        mid = m.get("id")
+        text = m.get("content", m.get("text", ""))
+        if mid and isinstance(text, str):
+            by_id[mid] = text
+    if not by_id:
+        return False
+    items = (concl.get("conclusions") or concl.get("items") or []
+             if isinstance(concl, dict) else concl)
+    if not isinstance(items, list):
+        return False
+    resolved_any = False
+    for orig in items:
+        if not isinstance(orig, dict):
+            continue
+        texts = [{"id": mid, "text": by_id[mid]}
+                 for mid in (orig.get("source_message_ids") or [])
+                 if mid in by_id]
+        orig["source_messages"] = texts
+        resolved_any = resolved_any or bool(texts)
+    return resolved_any
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--api-port", type=int, default=8000)
@@ -104,8 +153,15 @@ def main() -> int:
         n_concl = len(R.normalize_conclusions(concl))
         # 文言：先言所得結論之數，免得空集無聲。
         print(f"    collected {n_concl} conclusions", flush=True)
-        per_convo.append(R.score_conversation(
-            cid, labels[cid]["explicit_facts"], concl, judge_fn_recall))
+        # 文言：引文須見原文，勿使判官憑號斷言；解不出則記之。
+        resolved = resolve_source_text(base, f"recall_{cid}", c, concl)
+        if not resolved:
+            print("    warning: could not resolve cited source message text "
+                  "(overclaims falls back to conclusion-vs-fact)", flush=True)
+        scored = R.score_conversation(
+            cid, labels[cid]["explicit_facts"], concl, judge_fn_recall)
+        scored["source_text_missing"] = not resolved
+        per_convo.append(scored)
         print(f"    {per_convo[-1]['covered']} covered / "
               f"{per_convo[-1]['partial']} partial / "
               f"{per_convo[-1]['missing']} missing "
@@ -114,6 +170,8 @@ def main() -> int:
     rollup = R.score_alias(per_convo)
     rollup["judge_model"] = os.environ.get(
         "HONCHOBENCH_DECISION_MODEL", "cloudflare/clef-flash")
+    rollup["source_text_missing"] = [
+        c["conversation_id"] for c in per_convo if c.get("source_text_missing")]
     out = Path(args.out)
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps(rollup, indent=2))

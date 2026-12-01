@@ -46,6 +46,8 @@ import json
 import math
 from pathlib import Path
 
+from bench.budget import JudgeSkipped
+
 # ---------------------------------------------------------------------------
 # Constants (skill rule 11: questions, thresholds, weights in one module)
 # ---------------------------------------------------------------------------
@@ -112,6 +114,9 @@ def normalize_conclusions(raw) -> list[dict]:
 
     Keeps ``content`` plus the v3.7.0 evidence fields (``source_message_ids``,
     ``source_ids``) and ``id`` when present. Anything else passes through.
+    ``source_messages`` (resolved [{id, text}] pairs, when the caller
+    attached them) is kept verbatim — it is what grounds the ``overclaims``
+    question (see module docstring).
     """
     if isinstance(raw, dict):
         raw = raw.get("conclusions") or raw.get("items") or []
@@ -124,6 +129,7 @@ def normalize_conclusions(raw) -> list[dict]:
             "content": c.get("content", ""),
             "source_message_ids": c.get("source_message_ids") or [],
             "source_ids": c.get("source_ids") or [],
+            "source_messages": c.get("source_messages") or [],
         })
     return out
 
@@ -182,9 +188,16 @@ def judge_fact(fact: str, conclusion: dict, judge_fn) -> dict:
     state is a named JSON object, questions are ``RECALL_QUESTIONS``, and
     it returns ``{"covers_fact": {"score": 0..2},
     "overclaims": {"probability": 0..1}}``. Out-of-range answers raise
-    instead of being silently clamped.
+    instead of being silently clamped. The state carries the conclusion's
+    cited source messages as TEXT (``source_messages``) so the
+    ``overclaims`` question — which asks about the fact AND the cited
+    source messages — is judged on evidence the judge can actually see.
+    A ``JudgeSkipped`` from the judge propagates: the caller records the
+    pair as skipped, never as a 0.
     """
-    state = {"conclusion": conclusion, "fact": {"text": fact}}
+    state = {"conclusion": conclusion,
+             "fact": {"text": fact},
+             "source_messages": conclusion.get("source_messages") or []}
     answers = judge_fn(state, RECALL_QUESTIONS)
     score = float(answers["covers_fact"]["score"])
     over_prob = float(answers["overclaims"]["probability"])
@@ -213,8 +226,14 @@ def score_conversation(convo_id: str, facts: list[str],
     overclaimed: list[dict] = []
     for i, fact in enumerate(facts):
         best = None
+        skipped_pairs = 0
         for j in candidates.get(i, []):
-            judged = judge_fact(fact, conclusions[j], judge_fn)
+            try:
+                judged = judge_fact(fact, conclusions[j], judge_fn)
+            except JudgeSkipped:
+                # 文言：越預算者記跳過，勿以零充；他對仍可判。
+                skipped_pairs += 1
+                continue
             judged["conclusion_id"] = conclusions[j].get("id")
             judged["linked"] = bool(conclusions[j].get("source_message_ids"))
             if best is None or judged["score"] > best["score"]:
@@ -227,6 +246,16 @@ def score_conversation(convo_id: str, facts: list[str],
                     "content": conclusions[j]["content"],
                     "fact": fact,
                 })
+        if best is None and skipped_pairs and candidates.get(i):
+            # Every candidate pair was over budget: terminal skip, not a miss.
+            fact_results.append({
+                "fact": fact, "verdict": "skipped", "score": None,
+                "weight": IMPORTANCE_WEIGHTS.get(
+                    (weights or {}).get(fact, ""), DEFAULT_WEIGHT),
+                "best_conclusion_id": None, "linked": False,
+                "overclaims": False, "skipped": True,
+            })
+            continue
         if best is None:
             best = {"score": 0.0, "verdict": "missing",
                     "overclaims": False, "conclusion_id": None,
@@ -242,6 +271,7 @@ def score_conversation(convo_id: str, facts: list[str],
             "fact": fact, "verdict": best["verdict"], "score": best["score"],
             "weight": weight, "best_conclusion_id": best["conclusion_id"],
             "linked": best["linked"], "overclaims": best["overclaims"],
+            "skipped": False,
         })
     return {
         "conversation_id": convo_id,
@@ -252,28 +282,33 @@ def score_conversation(convo_id: str, facts: list[str],
 
 
 def _aggregate(fact_results: list[dict]) -> dict:
-    n = len(fact_results)
-    covered = sum(1 for f in fact_results if f["verdict"] == "covered")
-    partial = sum(1 for f in fact_results if f["verdict"] == "partial")
-    missing = sum(1 for f in fact_results if f["verdict"] == "missing")
-    total_w = sum(f["weight"] for f in fact_results) or 1.0
+    # 文言：跳過者不入分母，勿以未判充未中；其數另計。
+    judged = [f for f in fact_results if f.get("verdict") != "skipped"]
+    skipped = [f for f in fact_results if f.get("verdict") == "skipped"]
+    n = len(judged)
+    covered = sum(1 for f in judged if f["verdict"] == "covered")
+    partial = sum(1 for f in judged if f["verdict"] == "partial")
+    missing = sum(1 for f in judged if f["verdict"] == "missing")
+    total_w = sum(f["weight"] for f in judged) or 1.0
     weighted = sum(
         f["weight"] * (1.0 if f["verdict"] == "covered"
                        else 0.5 if f["verdict"] == "partial" else 0.0)
-        for f in fact_results) / total_w
-    linked_covered = [f for f in fact_results
+        for f in judged) / total_w
+    linked_covered = [f for f in judged
                       if f["verdict"] == "covered" and f["linked"]]
     return {
         "n_facts": n,
         "covered": covered,
         "partial": partial,
         "missing": missing,
+        "n_skipped": len(skipped),
         "recall": covered / n if n else 0.0,
         "partial_recall": (covered + 0.5 * partial) / n if n else 0.0,
         "weighted_recall": weighted,
         "linked_share": len(linked_covered) / covered if covered else 0.0,
-        "missing_facts": [f["fact"] for f in fact_results
+        "missing_facts": [f["fact"] for f in judged
                           if f["verdict"] == "missing"],
+        "skipped_facts": [f["fact"] for f in skipped],
     }
 
 
@@ -294,7 +329,9 @@ def score_alias(per_convo: list[dict]) -> dict:
         "covered": rollup["covered"],
         "partial": rollup["partial"],
         "missing": rollup["missing"],
+        "n_skipped": rollup["n_skipped"],
         "missing_facts": rollup["missing_facts"],
+        "skipped_facts": rollup["skipped_facts"],
         "per_conversation": [
             {k: c[k] for k in (
                 "conversation_id", "n_facts", "covered", "partial",
@@ -330,6 +367,15 @@ def render_md(score: dict) -> str:
     if score["missing_facts"]:
         lines += ["", "### Missing facts (first 10)", ""]
         lines += [f"- {f}" for f in score["missing_facts"][:10]]
+    if score.get("n_skipped"):
+        lines += ["", f"### Skipped facts (over judge budget: {score['n_skipped']})", ""]
+        lines += [f"- {f}" for f in score.get("skipped_facts", [])[:10]]
+    if score.get("source_text_missing"):
+        lines += ["", "### Source text unresolved "
+                  f"({len(score['source_text_missing'])} conversations)", "",
+                  "overclaims in these fell back to conclusion-vs-fact — the "
+                  "cited source messages could not be resolved to text.", ""]
+        lines += [f"- {c}" for c in score["source_text_missing"][:10]]
     if score["overclaimed_conclusions"]:
         lines += ["", "### Overclaimed conclusions",
                   f"({len(score['overclaimed_conclusions'])} flagged)", ""]
