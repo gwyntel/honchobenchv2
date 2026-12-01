@@ -17,9 +17,12 @@ Env contract:
     HONCHOBENCH_LIMIT        optional per-runner cap for smoke runs
     HONCHOBENCH_OUT          report dir (default reports/)
 
-Judge keys (read from process env, see docs/BENCH_RUNNER_SPEC.md §3):
-    OPENAI_API_KEY, LLM_OPENAI_COMPATIBLE_BASE_URL/API_KEY, BEAM_JUDGE_MODEL,
-    LONGMEM_JUDGE_MODEL, LOCOMO_JUDGE_MODEL, LLM_ANTHROPIC_API_KEY, OPENROUTER_API_KEY
+Judge keys (decision models via Plexus /v1/decisions, not chat judges):
+    HONCHOBENCH_DECISION_MODEL (default cloudflare/clef-flash),
+    HONCHOBENCH_BASE_URL, PLEXUS_API_KEY (via HONCHOBENCH_API_KEY_ENV).
+    The legacy chat-judge vars (BEAM_JUDGE_MODEL, LONGMEM_JUDGE_MODEL,
+    LOCOMO_JUDGE_MODEL) are superseded — the vendored runners are patched
+    (scripts/patch_honcho.py) to route judging through decision models.
 
 The model-under-test is the alias (set on every honcho role). The judge models
 are separate (routed through Plexus via scripts/patch_honcho.py + the env vars
@@ -31,6 +34,7 @@ from __future__ import annotations
 import json
 import os
 import signal
+import socket
 import subprocess
 import sys
 import time
@@ -58,6 +62,14 @@ def parse_aliases() -> list[str]:
     return [a.strip() for a in raw.split(",") if a.strip()]
 
 
+def _parse_runners(raw: str) -> set[str]:
+    """Split HONCHOBENCH_RUNNERS on commas, stripping whitespace.
+
+    文言：逗號之旁或有空格，不去之則名不符而誤跳。
+    """
+    return {r.strip() for r in raw.split(",") if r.strip()}
+
+
 def _limit() -> str | None:
     """Return the per-runner cap for smoke runs (None if unset)."""
     n = os.environ.get("HONCHOBENCH_LIMIT", "").strip()
@@ -70,6 +82,11 @@ def _limit() -> str | None:
 # ---------------------------------------------------------------------------
 def _runner_cmd(module: str, *args: str) -> list[str]:
     return ["uv", "run", "python", "-m", f"tests.bench.{module}", *args]
+
+
+def _runner_cmd_wrap(module: str, *args: str) -> list[str]:
+    # 文言：本庫之 runner，不加 tests.bench. 之前綴。
+    return ["uv", "run", "python", "-m", module, *args]
 
 
 def runner_commands(alias: str, ctx: dict) -> dict[str, list[str]]:
@@ -120,6 +137,12 @@ def runner_commands(alias: str, ctx: dict) -> dict[str, list[str]]:
             "--model", alias,
             "--output-dir", str(out / "coverage"),
         ),
+        # 文言：recall 階段（第一階）既活；經 Plexus /v1/decisions 判之，不用對話判官。
+        "recall": _runner_cmd_wrap(
+            "bench.run_recall",
+            "--api-port", str(ctx["port"]),
+            "--out", str(out / "recall.json"),
+        ),
     }
 
     # per-runner limit flags (only the flags each runner accepts)
@@ -136,16 +159,69 @@ def runner_commands(alias: str, ctx: dict) -> dict[str, list[str]]:
 # ---------------------------------------------------------------------------
 # Harness lifecycle
 # ---------------------------------------------------------------------------
+def _port_busy(port: int) -> bool:
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=1):
+            return True
+    except OSError:
+        return False
+
+
+def _harness_containers() -> list[str]:
+    proc = subprocess.run(
+        ["docker", "ps", "-q", "--filter", "name=honcho_harness"],
+        capture_output=True, text=True)
+    return proc.stdout.split()
+
+
+def _wait_ports_free(ports: list[int], timeout: int = 120) -> None:
+    # 文言：前任未退而後任即起，必爭埠而壞庫；故待其盡釋而後行。
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if not any(_port_busy(p) for p in ports):
+            return
+        time.sleep(2)
+    busy = [p for p in ports if _port_busy(p)]
+    raise TimeoutError(f"harness ports still busy after {timeout}s: {busy}")
+
+
+def _wait_no_harness_containers(timeout: int = 120) -> None:
+    # 文言：同名之器未除，後起者必認舊器為新，庫遂亡於拆建之間。
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if not _harness_containers():
+            return
+        time.sleep(2)
+    stale = _harness_containers()
+    if stale:
+        subprocess.run(["docker", "rm", "-f", *stale], capture_output=True)
+        time.sleep(2)
+    if _harness_containers():
+        raise TimeoutError(f"harness containers still present after {timeout}s: {stale}")
+
+
 class Harness:
     """Launch + tear down the honcho stack for one alias."""
 
-    def __init__(self, env: dict[str, str], port: int):
+    def __init__(self, env: dict[str, str], port: int, alias: str = ""):
         self.env = env
         self.port = port
+        self.alias = alias
         self.proc: subprocess.Popen | None = None
+        # 文言：harness 之 stdout 不得為無人讀取之管道；滿則子進程阻塞於 pipe_write。
+        self.log_path = ROOT / f"harness-{alias or port}.log"
+        self._log_fh = None
 
     def start(self) -> None:
         mode = os.environ.get("HONCHOBENCH_START", "harness")
+        if mode == "manual":
+            # 文言：手動之庫既備，5433/6379 當忙；唯待接口之埠，勿待庫。
+            _wait_ports_free([self.port], timeout=60)
+        else:
+            # 文言：殘器未除而起新棧，必沿舊名而認之；先清，後待埠空，方起。
+            if _harness_containers():
+                _wait_no_harness_containers(timeout=60)
+            _wait_ports_free([5433, 6379, self.port], timeout=60)
         if mode == "manual":
             # Pre-provisioned DB; start API + deriver directly.
             subprocess.run(
@@ -155,11 +231,13 @@ class Harness:
             self._wait_ready(timeout=120)
             return
         # harness.py: Docker Postgres/Redis + API + deriver, blocks in monitor.
+        # 文言：輸出歸檔，勿用管道；否則緩衝既滿，deriver 滯於 pipe_write 而全棧不前。
+        self._log_fh = open(self.log_path, "w", encoding="utf-8")
         self.proc = subprocess.Popen(
             ["uv", "run", "python", "tests/bench/harness.py",
              "--api-port", str(self.port)],
             cwd=VENDOR, env=self.env,
-            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+            stdout=self._log_fh, stderr=subprocess.STDOUT, text=True,
         )
         self._wait_ready(timeout=600)
 
@@ -168,7 +246,11 @@ class Harness:
         deadline = time.time() + timeout
         while time.time() < deadline:
             if self.proc and self.proc.poll() is not None:
-                tail = self.proc.stdout.read()[-2000:] if self.proc.stdout else ""
+                try:
+                    self._log_fh and self._log_fh.flush()
+                    tail = self.log_path.read_text(encoding="utf-8", errors="replace")[-2000:]
+                except Exception:
+                    tail = ""
                 raise RuntimeError(f"harness exited early:\n{tail}")
             try:
                 urllib.request.urlopen(url, timeout=2)
@@ -178,6 +260,7 @@ class Harness:
         raise TimeoutError(f"honcho not ready on :{self.port} within {timeout}s")
 
     def stop(self) -> None:
+        mode = os.environ.get("HONCHOBENCH_START", "harness")
         if self.proc and self.proc.poll() is None:
             self.proc.send_signal(signal.SIGINT)
             try:
@@ -187,6 +270,24 @@ class Harness:
         # manual mode teardown
         subprocess.run(["pkill", "-f", "uvicorn src.main:app"], capture_output=True)
         subprocess.run(["pkill", "-f", "python -m src.deriver"], capture_output=True)
+        # 文言：拆棧未竟而返，則次別名起而爭之；待器盡除、埠盡釋，方返。
+        # 手動之庫當留，勿待其埠；唯待接口之埠。
+        try:
+            if mode == "manual":
+                _wait_ports_free([self.port], timeout=120)
+            else:
+                _wait_no_harness_containers(timeout=120)
+                _wait_ports_free([5433, 6379, self.port], timeout=120)
+        except TimeoutError as e:
+            # 文言：拆棧之待不得奪整輪之果；記之，令次別名起時自驗。
+            print(f"warning: harness teardown wait timed out: {e}", file=sys.stderr)
+        # 文言：收檔，免得句柄洩漏。
+        if self._log_fh:
+            try:
+                self._log_fh.close()
+            except Exception:
+                pass
+            self._log_fh = None
 
 
 # ---------------------------------------------------------------------------
@@ -209,8 +310,11 @@ def benchmark_alias(alias: str, ctx: dict) -> dict:
         **os.environ,
         **role_env,
         # beam.py reads BEAM_DATA_DIR (patched) instead of the hardcoded path
-        "BEAM_DATA_DIR": str(ctx["data_root"] / "beam"),
+        # 文言：外設者尊之，以便單獨試。
+        "BEAM_DATA_DIR": os.environ.get("BEAM_DATA_DIR") or str(ctx["data_root"] / "beam"),
     }
+    # 文言：vendor 以徑行，需 src；判官之補丁需 bench（本庫）。二者皆自備，勿倚外殼。
+    full_env["PYTHONPATH"] = f"{ROOT}:{VENDOR}"
 
     # harness copies tests/bench/.env into the project root — pre-render it.
     render_harness_dotenv(alias, base_url, key_env)
@@ -219,11 +323,18 @@ def benchmark_alias(alias: str, ctx: dict) -> dict:
     out_dir.mkdir(parents=True, exist_ok=True)
 
     result: dict = {"alias": alias}
-    harness = Harness(full_env, ctx["port"])
+    harness = Harness(full_env, ctx["port"], alias)
     try:
         harness.start()
         result["start"] = "ok"
+        runners = _parse_runners(
+            os.environ.get("HONCHOBENCH_RUNNERS", "").strip()
+            or "longmem,locomo,beam,oolong,recall")
+        # 文言：molecular/coverage 者以受測者自評，非評系統；決策版闕之，待議。
         for name, cmd in runner_commands(alias, ctx).items():
+            if name not in runners:
+                print(f"  [{alias}] {name} skipped (filter)")
+                continue
             print(f"  [{alias}] {name} ...", flush=True)
             result[name] = _run_cmd(cmd, full_env, VENDOR)
     except Exception as e:  # noqa: BLE001
@@ -263,7 +374,7 @@ def main() -> int:
         "base_url": os.environ.get("HONCHOBENCH_BASE_URL", DEFAULT_BASE_URL),
         "api_key_env": os.environ.get("HONCHOBENCH_API_KEY_ENV", DEFAULT_API_KEY_ENV),
         "port": int(os.environ.get("HONCHOBENCH_PORT", DEFAULT_HONCHO_PORT)),
-        "out_root": Path(os.environ.get("HONCHOBENCH_OUT", "reports")),
+        "out_root": Path(os.environ.get("HONCHOBENCH_OUT", "reports")).resolve(),
         "data_root": ROOT / "data",
     }
 

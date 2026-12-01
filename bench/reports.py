@@ -55,10 +55,15 @@ def write_results(results: dict[str, dict], out_root: Path) -> None:
 
     (out_root / "results.md").write_text("\n".join(lines))
 
-    # per-alias summary
+    # per-alias summary (rebuilt whole each call — never append, or a second
+    # write_results call would duplicate the recall section below).
     for alias, r in results.items():
         alias_dir = out_root / alias
         alias_dir.mkdir(parents=True, exist_ok=True)
-        (alias_dir / "SUMMARY.md").write_text(
-            f"# {alias}\n\n" + "\n".join(f"- {k}: {v}" for k, v in _extract_metrics(r).items())
-        )
+        text = (f"# {alias}\n\n"
+                + "\n".join(f"- {k}: {v}" for k, v in _extract_metrics(r).items()))
+        recall = alias_dir / "recall.json"
+        if recall.exists():
+            from bench.scoring.recall import render_md  # cheap local import
+            text += "\n\n" + render_md(json.loads(recall.read_text()))
+        (alias_dir / "SUMMARY.md").write_text(text)
