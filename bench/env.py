@@ -76,9 +76,13 @@ def honcho_env_for_alias(
         )
 
     if include_scheduling:
-        # Drain the deriver queue immediately — no batching/token gate.
+        # Drain the deriver queue immediately — no batching/token gate —
+        # and actually in parallel: upstream defaults to 1 worker, so the
+        # queue drains serially. 4 fits the Plexus per-model cap (4) and
+        # is far under the pool-derived cap (4.0 x (10 + 20) = 120).
         env.update(
             {
+                "DERIVER_WORKERS": "4",
                 "DERIVER_FLUSH_ENABLED": "true",
                 "DERIVER_REPRESENTATION_BATCH_WORK_UNIT_TARGET_TOKENS": "0",
                 "DERIVER_REPRESENTATION_BATCH_MAX_AGE_SECONDS": "0",
