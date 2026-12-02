@@ -89,6 +89,19 @@ def _limit() -> str | None:
 # Runner definitions. Each is a template of argv fragments; `{...}` is
 # interpolated per alias. cwd is always _vendor/honcho; `uv run` supplies deps.
 # ---------------------------------------------------------------------------
+# Deriver-queue patience, in seconds, for the three runners that wait on
+# it (longmem / locomo / beam). Upstream defaults are 600 for locomo and
+# beam and 10000 for longmem; 600 killed locomo + beam on every alias in
+# the Nov 27 run, when dream deductions started succeeding slowly
+# (37–70s each) instead of failing fast. 10000 is longmem's precedent —
+# the patient end of what the codebase already does. There is no
+# disable: the same value also bounds the post-dream drain (both waits
+# go through _wait_for_queue_empty), and 0 would fire immediately.
+# With DERIVER_WORKERS=4 the drains run 4-wide, so 10000s is headroom,
+# not a target.
+DERIVER_QUEUE_TIMEOUT_SECONDS = 10000
+
+
 def _runner_cmd(module: str, *args: str) -> list[str]:
     return ["uv", "run", "python", "-m", f"tests.bench.{module}", *args]
 
@@ -110,18 +123,21 @@ def runner_commands(alias: str, ctx: dict) -> dict[str, list[str]]:
             "--test-file", str(data / "longmem" / "longmemeval_oracle.json"),
             "--base-api-port", str(ctx["port"]),
             "--json-output", str(out / "longmem.json"),
+            "--timeout", str(DERIVER_QUEUE_TIMEOUT_SECONDS),
         ),
         "locomo": _runner_cmd(
             "locomo",
             "--data-file", str(data / "locomo" / "locomo10.json"),
             "--base-api-port", str(ctx["port"]),
             "--json-output", str(out / "locomo.json"),
+            "--timeout", str(DERIVER_QUEUE_TIMEOUT_SECONDS),
         ),
         "beam": _runner_cmd(
             "beam",
             "--context-length", "100K",
             "--base-api-port", str(ctx["port"]),
             "--json-output", str(out / "beam.json"),
+            "--timeout", str(DERIVER_QUEUE_TIMEOUT_SECONDS),
         ),
         "oolong": _runner_cmd(
             "oolong",
